@@ -1,0 +1,6 @@
+{
+  "name": "StudyMate AI",
+  "description": "Upload study PDFs, chat with cited page sources, generate adaptive quizzes, and track quiz scores over time.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

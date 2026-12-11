@@ -1,0 +1,66 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Default deny everything unless explicitly authorized
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAllowedDocumentType() {
+      return request.resource.contentType == 'application/pdf'
+        || request.resource.contentType == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        || request.resource.contentType == 'text/plain';
+    }
+
+    match /users/{userId}/documents/{documentId}/{fileName} {
+      allow read: if isSignedIn()
+        && isValidId(userId)
+        && isValidId(documentId)
+        && request.auth.uid == userId
+        && (resource == null || resource.metadata == null || resource.metadata.userId == request.auth.uid);
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidId(documentId)
+        && request.auth.uid == userId
+        && fileName is string
+        && fileName.size() >= 1
+        && fileName.size() <= 180
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 20 * 1024 * 1024
+        && isAllowedDocumentType()
+        && request.resource.metadata != null
+        && request.resource.metadata.userId == request.auth.uid;
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidId(documentId)
+        && request.auth.uid == userId
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 20 * 1024 * 1024
+        && isAllowedDocumentType()
+        && request.resource.metadata != null
+        && request.resource.metadata.userId == request.auth.uid
+        && resource != null
+        && resource.metadata != null
+        && request.resource.metadata.userId == resource.metadata.userId;
+
+      allow delete: if isSignedIn()
+        && isValidId(userId)
+        && isValidId(documentId)
+        && request.auth.uid == userId
+        && (resource == null || resource.metadata == null || resource.metadata.userId == request.auth.uid);
+    }
+  }
+}
