@@ -7,6 +7,10 @@ import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 import { db } from './db.ts';
 
 function getFirebaseProjectId(): string | null {
+  const fromEnv = process.env.FIREBASE_PROJECT_ID?.trim();
+  if (fromEnv && fromEnv !== 'remixed-project-id') {
+    return fromEnv;
+  }
   try {
     const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (!fs.existsSync(configPath)) return null;
@@ -26,6 +30,10 @@ const adminApp = firebaseProjectId
     ? getApp()
     : initializeApp({ projectId: firebaseProjectId })
   : null;
+
+export function isFirebaseAuthConfigured(): boolean {
+  return Boolean(adminApp);
+}
 
 function ensureSqliteUser(user: { id: string; name: string; email: string }): void {
   const existingById = db
@@ -78,6 +86,14 @@ function ensureSqliteUser(user: { id: string; name: string; email: string }): vo
         existingByEmail.id
       );
       db.prepare('UPDATE usage_events SET user_id = ? WHERE user_id = ?').run(
+        user.id,
+        existingByEmail.id
+      );
+      db.prepare('UPDATE document_summaries SET user_id = ? WHERE user_id = ?').run(
+        user.id,
+        existingByEmail.id
+      );
+      db.prepare('UPDATE evaluation_runs SET user_id = ? WHERE user_id = ?').run(
         user.id,
         existingByEmail.id
       );
@@ -256,10 +272,11 @@ function verifyCsrfForCookieAuth(req: Request): boolean {
     return true;
   }
   const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] || req.headers.host) as string | undefined;
+  const rawHost = (req.headers['x-forwarded-host'] || req.headers.host) as string | undefined;
+  const host = rawHost ? rawHost.split(',')[0].trim().toLowerCase() : undefined;
   if (origin && host) {
     try {
-      const originHost = new URL(origin).host;
+      const originHost = new URL(origin).host.toLowerCase();
       if (originHost === host) return true;
     } catch {
       return false;

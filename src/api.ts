@@ -19,6 +19,59 @@ import type {
 
 let inMemoryToken: string | null = null;
 
+function isLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === 'localhost' || lower === '127.0.0.1' || lower === '::1';
+}
+
+export function resolveApiBaseUrl(): string {
+  const raw =
+    typeof import.meta.env.VITE_API_BASE_URL === 'string'
+      ? import.meta.env.VITE_API_BASE_URL.trim()
+      : '';
+  if (!raw) return '';
+
+  const normalized = raw.replace(/\/+$/, '');
+  try {
+    const parsed = new URL(normalized);
+    if (
+      typeof window !== 'undefined' &&
+      !isLoopbackHost(window.location.hostname) &&
+      isLoopbackHost(parsed.hostname)
+    ) {
+      console.warn(
+        '[StudyMate API] Ignoring localhost VITE_API_BASE_URL in a non-local browser origin; falling back to same-origin /api.'
+      );
+      return '';
+    }
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+  } catch {
+    return normalized;
+  }
+}
+
+export function apiUrl(path: string): string {
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  const base = resolveApiBaseUrl();
+  return base ? `${base}${cleanPath}` : cleanPath;
+}
+
+function buildApiHttpError(status: number, data: unknown, fallback: string): Error {
+  const serverErr =
+    data && typeof data === 'object' && 'error' in data && typeof (data as { error?: unknown }).error === 'string'
+      ? (data as { error: string }).error
+      : '';
+  if (serverErr) {
+    return new Error(serverErr);
+  }
+  if (status === 404) {
+    return new Error(
+      'Backend API endpoint returned HTTP 404. Ensure the Express backend server is deployed and VITE_API_BASE_URL (or Vercel rewrite) targets it.'
+    );
+  }
+  return new Error(fallback);
+}
+
 export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
 }
@@ -53,7 +106,7 @@ async function apiJson<T>(
 
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await fetch(apiUrl(url), {
       ...fetchOptions,
       signal: fetchOptions.signal ?? controller.signal,
       credentials: 'include',
@@ -73,11 +126,7 @@ async function apiJson<T>(
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(
-      typeof data?.error === 'string'
-        ? data.error
-        : `Request failed with status ${res.status}`
-    );
+    throw buildApiHttpError(res.status, data, `Request failed with status ${res.status}`);
   }
   return data as T;
 }
@@ -135,7 +184,7 @@ export async function fetchDocumentPages(documentId: string): Promise<{
   return apiJson(`/api/documents/${encodeURIComponent(documentId)}/pages`);
 }
 
-const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks (safe under proxy limits up to 20 MB total)
+const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks (safe under proxy limits up to 50 MB total)
 
 function inferUploadMimeType(file: File): string {
   if (file.type) return file.type;
@@ -205,7 +254,7 @@ export async function uploadPdfDocument(
     const timer = setTimeout(() => controller.abort(), 60_000);
     let chunkRes: Response;
     try {
-      chunkRes = await fetch('/api/documents/upload/chunk', {
+      chunkRes = await fetch(apiUrl('/api/documents/upload/chunk'), {
         method: 'POST',
         credentials: 'include',
         signal: controller.signal,
@@ -223,10 +272,10 @@ export async function uploadPdfDocument(
 
     const chunkData = await chunkRes.json().catch(() => ({}));
     if (!chunkRes.ok) {
-      throw new Error(
-        typeof chunkData?.error === 'string'
-          ? chunkData.error
-          : `Upload failed with status ${chunkRes.status}`
+      throw buildApiHttpError(
+        chunkRes.status,
+        chunkData,
+        `Upload failed with status ${chunkRes.status}`
       );
     }
 
@@ -297,7 +346,7 @@ export async function streamChatQuestion(params: {
   }) => void;
 }): Promise<void> {
   const headers = await buildHeaders({ 'Content-Type': 'application/json' });
-  const res = await fetch('/api/chats/stream', {
+  const res = await fetch(apiUrl('/api/chats/stream'), {
     method: 'POST',
     credentials: 'include',
     headers,
@@ -312,7 +361,7 @@ export async function streamChatQuestion(params: {
 
   if (!res.ok) {
     const errJson = await res.json().catch(() => ({}));
-    throw new Error(errJson?.error || `Stream failed (${res.status})`);
+    throw buildApiHttpError(res.status, errJson, `Stream failed (${res.status})`);
   }
 
   if (!res.body) {
@@ -397,7 +446,7 @@ export async function generateQuiz(params: {
 
   let res: Response;
   try {
-    res = await fetch('/api/quizzes/generate', {
+    res = await fetch(apiUrl('/api/quizzes/generate'), {
       method: 'POST',
       credentials: 'include',
       signal: controller.signal,
@@ -417,10 +466,10 @@ export async function generateQuiz(params: {
     if (!contentType.includes('text/event-stream')) {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(
-          typeof data?.error === 'string'
-            ? data.error
-            : `Quiz generation failed with status ${res.status}`
+        throw buildApiHttpError(
+          res.status,
+          data,
+          `Quiz generation failed with status ${res.status}`
         );
       }
       return data.quiz as QuizItem;
@@ -552,7 +601,7 @@ export async function generateWeakAreaQuiz(params: {
 
   let res: Response;
   try {
-    res = await fetch('/api/quizzes/weak-areas', {
+    res = await fetch(apiUrl('/api/quizzes/weak-areas'), {
       method: 'POST',
       credentials: 'include',
       signal: controller.signal,
@@ -572,10 +621,10 @@ export async function generateWeakAreaQuiz(params: {
     if (!contentType.includes('text/event-stream')) {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(
-          typeof data?.error === 'string'
-            ? data.error
-            : `Weak-area quiz generation failed with status ${res.status}`
+        throw buildApiHttpError(
+          res.status,
+          data,
+          `Weak-area quiz generation failed with status ${res.status}`
         );
       }
       return data.quiz as QuizItem;
@@ -735,7 +784,7 @@ export async function runEvaluationApi(params: {
 
   let res: Response;
   try {
-    res = await fetch('/api/evaluations/run', {
+    res = await fetch(apiUrl('/api/evaluations/run'), {
       method: 'POST',
       credentials: 'include',
       signal: controller.signal,
@@ -759,10 +808,10 @@ export async function runEvaluationApi(params: {
     if (!contentType.includes('text/event-stream')) {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(
-          typeof data?.error === 'string'
-            ? data.error
-            : `Evaluation failed with status ${res.status}`
+        throw buildApiHttpError(
+          res.status,
+          data,
+          `Evaluation failed with status ${res.status}`
         );
       }
       return data.run as EvaluationRun;

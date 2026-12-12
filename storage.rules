@@ -37,7 +37,7 @@ service firebase.storage {
         && fileName.size() <= 180
         && request.resource != null
         && request.resource.size > 0
-        && request.resource.size <= 20 * 1024 * 1024
+        && request.resource.size <= 50 * 1024 * 1024
         && isAllowedDocumentType()
         && request.resource.metadata != null
         && request.resource.metadata.userId == request.auth.uid;
@@ -48,7 +48,7 @@ service firebase.storage {
         && request.auth.uid == userId
         && request.resource != null
         && request.resource.size > 0
-        && request.resource.size <= 20 * 1024 * 1024
+        && request.resource.size <= 50 * 1024 * 1024
         && isAllowedDocumentType()
         && request.resource.metadata != null
         && request.resource.metadata.userId == request.auth.uid

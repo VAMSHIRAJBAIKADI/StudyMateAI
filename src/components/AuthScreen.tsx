@@ -124,7 +124,7 @@ export function AuthScreen() {
           <div className="mt-10 pt-6 border-t border-slate-800 space-y-3 text-xs text-slate-300">
             <div className="flex items-baseline justify-between gap-2">
               <span className="font-medium text-slate-100">01. Page-Indexed PDFs, DOCX &amp; TXT</span>
-              <span className="font-mono text-indigo-300 tabular-nums shrink-0">Up to 20 MB</span>
+              <span className="font-mono text-indigo-300 tabular-nums shrink-0">Up to 50 MB</span>
             </div>
             <div className="flex items-baseline justify-between gap-2">
               <span className="font-medium text-slate-100">02. Clickable Page Citations</span>

@@ -7,7 +7,7 @@
 4. `email` in `private/account` must exactly match `request.auth.token.email`.
 5. `sources` arrays on chat messages are bounded (`<= 10` elements) with strict element schema validation (allowing optional `documentId`, `documentTitle`, `filename` strings for multi-document citations).
 6. Flashcard spaced-repetition fields (`easeFactor`, `intervalDays`, `repetitions`, `lastRating`, `status`), quiz result fields (`questionCount`, `score`, `questions`, `answers`, `weakTopics`), and evaluation run fields (`totalQuestions`, `accuracyPercent`, `results` bounded to `<= 20` items with strict `verdict` enum) are strictly bounded and validated against schema enums and lengths.
-7. In `storage.rules`, all `/users/{userId}/documents/{documentId}/{fileName}` objects require `request.auth != null && request.auth.uid == userId`, `userId` metadata match & immutability, `<= 20 MB`, and PDF/DOCX/TXT content types only.
+7. In `storage.rules`, all `/users/{userId}/documents/{documentId}/{fileName}` objects require `request.auth != null && request.auth.uid == userId`, `userId` metadata match & immutability, `<= 50 MB`, and PDF/DOCX/TXT content types only.
 8. No unauthenticated access, no cross-user reads/writes/deletes, no unprotected list queries, and no shadow/ghost fields are permitted.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads
@@ -22,4 +22,4 @@
 9. **Client Timestamp Forgery**: `createdAt` or `updatedAt` set to a forged timestamp instead of `request.time`. -> `PERMISSION_DENIED`.
 10. **Orphaned Message Write**: Creating `/users/u1/chats/missingDoc/messages/m1` without parent `chats/missingDoc`. -> `PERMISSION_DENIED`.
 11. **Cross-User Read/Delete**: `request.auth.uid = "u2"` calling `get` or `delete` on `/users/u1/quizzes/q1` or `/users/u1/flashcards/c1`. -> `PERMISSION_DENIED`.
-12. **Storage Oversize / Wrong MIME**: Uploading `.exe` or >20 MB object under `storage.rules`. -> `PERMISSION_DENIED`.
+12. **Storage Oversize / Wrong MIME**: Uploading `.exe` or >50 MB object under `storage.rules`. -> `PERMISSION_DENIED`.

@@ -1,5 +1,15 @@
 import crypto from 'crypto';
 import { db, type ChunkRow } from './db.ts';
+import {
+  classifySupabaseError,
+  EMBEDDING_DIMENSIONS,
+  formatPgvectorLiteral,
+  getSupabaseAdmin,
+  isSupabaseConfigured,
+  SupabaseVectorError,
+} from './supabase.ts';
+
+export { isSupabaseConfigured, SupabaseVectorError };
 
 export interface VectorRecordInput {
   userId: string;
@@ -19,6 +29,18 @@ export interface RetrievedChunk {
   chunkIndex: number;
   content: string;
   score: number;
+}
+
+interface SupabaseMatchRow {
+  id: string;
+  user_id: string;
+  document_id: string;
+  document_title: string | null;
+  filename: string | null;
+  page_number: number;
+  chunk_index: number;
+  chunk_text: string;
+  similarity: number;
 }
 
 function cosineSimilarity(a: number[], b: number[]): number {
@@ -42,22 +64,6 @@ function cosineSimilarity(a: number[], b: number[]): number {
   return dot / denom;
 }
 
-const QDRANT_URL = process.env.QDRANT_URL?.replace(/\/$/, '');
-const QDRANT_COLLECTION = process.env.QDRANT_COLLECTION || 'studymate_chunks';
-
-async function ensureQdrantCollection(vectorSize: number): Promise<void> {
-  if (!QDRANT_URL) return;
-  const checkRes = await fetch(`${QDRANT_URL}/collections/${QDRANT_COLLECTION}`);
-  if (checkRes.ok) return;
-  await fetch(`${QDRANT_URL}/collections/${QDRANT_COLLECTION}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      vectors: { size: vectorSize, distance: 'Cosine' },
-    }),
-  });
-}
-
 export interface DocumentInsertInput {
   id: string;
   userId: string;
@@ -77,6 +83,12 @@ function validateVectorRecords(records: VectorRecordInput[]): number {
   const expectedDim = records[0].embedding.length;
   if (expectedDim === 0) {
     throw new Error('Vector embedding dimensions must be greater than zero.');
+  }
+  if (isSupabaseConfigured() && expectedDim !== EMBEDDING_DIMENSIONS) {
+    throw new SupabaseVectorError(
+      `Embedding dimension mismatch: pgvector schema expects ${EMBEDDING_DIMENSIONS} dimensions, received ${expectedDim}.`,
+      { statusCode: 400, code: 'VECTOR_DIMENSION_MISMATCH' }
+    );
   }
 
   for (let i = 0; i < records.length; i++) {
@@ -103,6 +115,53 @@ function validateVectorRecords(records: VectorRecordInput[]): number {
   return expectedDim;
 }
 
+const SUPABASE_INSERT_BATCH_SIZE = 50;
+
+async function insertChunksIntoSupabase(
+  records: VectorRecordInput[],
+  meta?: { documentTitle?: string; filename?: string }
+): Promise<string[]> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return [];
+
+  const insertedIds: string[] = [];
+  for (let i = 0; i < records.length; i += SUPABASE_INSERT_BATCH_SIZE) {
+    const batch = records.slice(i, i + SUPABASE_INSERT_BATCH_SIZE);
+    const payload = batch.map((item) => {
+      const id = crypto.randomUUID();
+      insertedIds.push(id);
+      return {
+        id,
+        user_id: item.userId,
+        document_id: item.documentId,
+        document_title: meta?.documentTitle ?? null,
+        filename: meta?.filename ?? null,
+        page_number: item.pageNumber,
+        chunk_index: item.chunkIndex,
+        chunk_text: item.content,
+        embedding: formatPgvectorLiteral(item.embedding),
+      };
+    });
+
+    const { error } = await supabase.from('document_chunks').insert(payload);
+    if (error) {
+      // Best-effort cleanup of earlier batches for this document if a later batch fails
+      const userId = records[0]?.userId;
+      const documentId = records[0]?.documentId;
+      if (userId && documentId && i > 0) {
+        await supabase
+          .from('document_chunks')
+          .delete()
+          .eq('user_id', userId)
+          .eq('document_id', documentId);
+      }
+      throw classifySupabaseError(error, 'insert');
+    }
+  }
+
+  return insertedIds;
+}
+
 export async function saveDocumentWithVectors(
   docInput: DocumentInsertInput,
   records: VectorRecordInput[]
@@ -114,6 +173,17 @@ export async function saveDocumentWithVectors(
   }
 
   const expectedDim = validateVectorRecords(records);
+  const supabase = getSupabaseAdmin();
+  let chunkIds: string[] = [];
+
+  if (supabase) {
+    chunkIds = await insertChunksIntoSupabase(records, {
+      documentTitle: docInput.title,
+      filename: docInput.filename,
+    });
+  } else {
+    chunkIds = records.map(() => crypto.randomUUID());
+  }
 
   const insertDocStmt = db.prepare(`
     INSERT INTO documents (id, user_id, title, filename, file_type, file_size, page_count, chunk_count, created_at)
@@ -124,18 +194,6 @@ export async function saveDocumentWithVectors(
     INSERT INTO document_chunks (id, user_id, document_id, page_number, chunk_index, content, embedding)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
-
-  const qdrantPoints: Array<{
-    id: string;
-    vector: number[];
-    payload: {
-      user_id: string;
-      document_id: string;
-      page_number: number;
-      chunk_index: number;
-      content: string;
-    };
-  }> = [];
 
   const saveAll = db.transaction(() => {
     insertDocStmt.run(
@@ -150,8 +208,9 @@ export async function saveDocumentWithVectors(
       docInput.createdAt
     );
 
-    for (const item of records) {
-      const id = crypto.randomUUID();
+    for (let i = 0; i < records.length; i++) {
+      const item = records[i];
+      const id = chunkIds[i] || crypto.randomUUID();
       insertChunkStmt.run(
         id,
         item.userId,
@@ -161,67 +220,46 @@ export async function saveDocumentWithVectors(
         item.content,
         JSON.stringify(item.embedding)
       );
-      if (QDRANT_URL) {
-        qdrantPoints.push({
-          id,
-          vector: item.embedding,
-          payload: {
-            user_id: item.userId,
-            document_id: item.documentId,
-            page_number: item.pageNumber,
-            chunk_index: item.chunkIndex,
-            content: item.content,
-          },
-        });
-      }
     }
   });
 
-  saveAll();
-  console.info(
-    `[VectorStore] Saved document=${docInput.id} with ${records.length} chunk-vector records (dimensions=${expectedDim}).`
-  );
-
-  if (QDRANT_URL && qdrantPoints.length > 0) {
-    try {
-      await ensureQdrantCollection(expectedDim);
-      await fetch(`${QDRANT_URL}/collections/${QDRANT_COLLECTION}/points?wait=true`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ points: qdrantPoints }),
-      });
-    } catch (err) {
-      console.warn('Qdrant sync skipped, using embedded vector store:', err);
+  try {
+    saveAll();
+  } catch (sqliteErr) {
+    if (supabase) {
+      await supabase
+        .from('document_chunks')
+        .delete()
+        .eq('user_id', docInput.userId)
+        .eq('document_id', docInput.id);
     }
+    throw sqliteErr;
   }
+
+  console.info(
+    `[VectorStore] Saved document=${docInput.id} with ${records.length} chunk-vector records (dimensions=${expectedDim}, backend=${supabase ? 'supabase-pgvector+sqlite' : 'sqlite'}).`
+  );
 }
 
 export async function upsertDocumentVectors(records: VectorRecordInput[]): Promise<void> {
   if (records.length === 0) return;
-  const expectedDim = validateVectorRecords(records);
+  validateVectorRecords(records);
+
+  const supabase = getSupabaseAdmin();
+  const chunkIds = supabase
+    ? await insertChunksIntoSupabase(records)
+    : records.map(() => crypto.randomUUID());
 
   const insertStmt = db.prepare(`
     INSERT INTO document_chunks (id, user_id, document_id, page_number, chunk_index, content, embedding)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
 
-  const qdrantPoints: Array<{
-    id: string;
-    vector: number[];
-    payload: {
-      user_id: string;
-      document_id: string;
-      page_number: number;
-      chunk_index: number;
-      content: string;
-    };
-  }> = [];
-
   const insertMany = db.transaction((items: VectorRecordInput[]) => {
-    for (const item of items) {
-      const id = crypto.randomUUID();
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       insertStmt.run(
-        id,
+        chunkIds[i] || crypto.randomUUID(),
         item.userId,
         item.documentId,
         item.pageNumber,
@@ -229,36 +267,10 @@ export async function upsertDocumentVectors(records: VectorRecordInput[]): Promi
         item.content,
         JSON.stringify(item.embedding)
       );
-      if (QDRANT_URL) {
-        qdrantPoints.push({
-          id,
-          vector: item.embedding,
-          payload: {
-            user_id: item.userId,
-            document_id: item.documentId,
-            page_number: item.pageNumber,
-            chunk_index: item.chunkIndex,
-            content: item.content,
-          },
-        });
-      }
     }
   });
 
   insertMany(records);
-
-  if (QDRANT_URL && qdrantPoints.length > 0) {
-    try {
-      await ensureQdrantCollection(expectedDim);
-      await fetch(`${QDRANT_URL}/collections/${QDRANT_COLLECTION}/points?wait=true`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ points: qdrantPoints }),
-      });
-    } catch (err) {
-      console.warn('Qdrant sync skipped, using embedded vector store:', err);
-    }
-  }
 }
 
 const BM25_STOPWORDS = new Set([
@@ -302,7 +314,6 @@ export function computeBm25Scores(queryText: string, documents: string[]): numbe
     return { tf, dl: tokens.length };
   });
 
-  // Document frequency per query term
   const dfMap = new Map<string, number>();
   for (const term of queryTerms) {
     let df = 0;
@@ -322,7 +333,7 @@ export function computeBm25Scores(queryText: string, documents: string[]): numbe
     .replace(/\s+/g, ' ')
     .trim();
 
-  const scores = termFreqMaps.map((entry, idx) => {
+  return termFreqMaps.map((entry, idx) => {
     if (entry.dl === 0) return 0;
     let bm25 = 0;
     for (const term of queryTerms) {
@@ -335,7 +346,6 @@ export function computeBm25Scores(queryText: string, documents: string[]): numbe
       bm25 += idf * (numerator / denominator);
     }
 
-    // Small exact phrase boost for multi-word matches
     if (normalizedQueryPhrase.length >= 6 && queryTerms.length >= 2) {
       const normalizedDoc = documents[idx]
         .toLowerCase()
@@ -348,47 +358,45 @@ export function computeBm25Scores(queryText: string, documents: string[]): numbe
 
     return bm25;
   });
-
-  return scores;
 }
 
-interface ChunkWithDocRow extends ChunkRow {
-  document_title?: string;
+interface HybridCandidateItem {
+  id: string;
+  documentId: string;
+  documentTitle?: string;
   filename?: string;
+  pageNumber: number;
+  chunkIndex: number;
+  content: string;
+  vectorScore: number;
 }
 
-function rankHybridCandidates(
-  rows: ChunkWithDocRow[],
+function fuseHybridCandidates(
+  candidates: HybridCandidateItem[],
   queryText: string,
-  queryEmbedding: number[],
   topK: number
 ): RetrievedChunk[] {
-  if (rows.length === 0) return [];
+  if (candidates.length === 0) return [];
 
-  const vectorScores = rows.map((row) => {
-    const vector = JSON.parse(row.embedding) as number[];
-    return Math.max(0, cosineSimilarity(queryEmbedding, vector));
-  });
-
+  const vectorScores = candidates.map((c) => Math.max(0, c.vectorScore));
   const bm25Scores = computeBm25Scores(
     queryText,
-    rows.map((r) => r.content)
+    candidates.map((c) => c.content)
   );
 
-  // Rank orderings for Reciprocal Rank Fusion (RRF)
-  const vectorOrder = rows
+  const vectorOrder = candidates
     .map((_, idx) => ({ idx, score: vectorScores[idx] }))
     .sort((a, b) => b.score - a.score);
-  const vectorRanks = new Array<number>(rows.length);
+  const vectorRanks = new Array<number>(candidates.length);
   vectorOrder.forEach((item, rank) => {
     vectorRanks[item.idx] = rank + 1;
   });
 
   const maxBm25 = Math.max(0, ...bm25Scores);
-  const bm25Order = rows
+  const bm25Order = candidates
     .map((_, idx) => ({ idx, score: bm25Scores[idx] }))
     .sort((a, b) => b.score - a.score);
-  const bm25Ranks = new Array<number>(rows.length);
+  const bm25Ranks = new Array<number>(candidates.length);
   bm25Order.forEach((item, rank) => {
     bm25Ranks[item.idx] = rank + 1;
   });
@@ -400,7 +408,7 @@ function rankHybridCandidates(
   const rrfK = 60;
   const maxPossibleRrf = 2 / (rrfK + 1);
 
-  const combined = rows.map((row, idx) => {
+  const combined = candidates.map((cand, idx) => {
     const normVec =
       vecRange > 1e-6 ? (vectorScores[idx] - minVec) / vecRange : vectorScores[idx];
     const normBm25 = maxBm25 > 0 ? bm25Scores[idx] / maxBm25 : 0;
@@ -416,6 +424,36 @@ function rankHybridCandidates(
         : 0.8 * normVec + 0.2 * normRrf;
 
     return {
+      id: cand.id,
+      documentId: cand.documentId,
+      documentTitle: cand.documentTitle,
+      filename: cand.filename,
+      pageNumber: cand.pageNumber,
+      chunkIndex: cand.chunkIndex,
+      content: cand.content,
+      score: Number(hybridScore.toFixed(4)),
+    };
+  });
+
+  combined.sort((a, b) => b.score - a.score);
+  return combined.slice(0, topK);
+}
+
+interface ChunkWithDocRow extends ChunkRow {
+  document_title?: string;
+  filename?: string;
+}
+
+function rankHybridCandidates(
+  rows: ChunkWithDocRow[],
+  queryText: string,
+  queryEmbedding: number[],
+  topK: number
+): RetrievedChunk[] {
+  if (rows.length === 0) return [];
+  const candidates: HybridCandidateItem[] = rows.map((row) => {
+    const vector = JSON.parse(row.embedding) as number[];
+    return {
       id: row.id,
       documentId: row.document_id,
       documentTitle: row.document_title,
@@ -423,12 +461,47 @@ function rankHybridCandidates(
       pageNumber: row.page_number,
       chunkIndex: row.chunk_index,
       content: row.content,
-      score: Number(hybridScore.toFixed(4)),
+      vectorScore: Math.max(0, cosineSimilarity(queryEmbedding, vector)),
     };
   });
+  return fuseHybridCandidates(candidates, queryText, topK);
+}
 
-  combined.sort((a, b) => b.score - a.score);
-  return combined.slice(0, topK);
+async function querySupabaseVectorMatches(params: {
+  userId: string;
+  documentId: string | null;
+  queryEmbedding: number[];
+  matchCount: number;
+}): Promise<SupabaseMatchRow[]> {
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return [];
+
+  const vectorLiteral = formatPgvectorLiteral(params.queryEmbedding);
+  const { data, error } = await supabase.rpc('match_document_chunks', {
+    p_user_id: params.userId,
+    p_query_embedding: vectorLiteral,
+    p_document_id: params.documentId,
+    p_match_count: Math.min(50, Math.max(1, params.matchCount)),
+  });
+
+  if (error) {
+    throw classifySupabaseError(error, 'similarity search');
+  }
+
+  return Array.isArray(data) ? (data as SupabaseMatchRow[]) : [];
+}
+
+function mapSupabaseMatchesToRetrieved(rows: SupabaseMatchRow[]): RetrievedChunk[] {
+  return rows.map((row) => ({
+    id: String(row.id),
+    documentId: String(row.document_id),
+    documentTitle: row.document_title ?? undefined,
+    filename: row.filename ?? undefined,
+    pageNumber: Number(row.page_number),
+    chunkIndex: Number(row.chunk_index),
+    content: String(row.chunk_text),
+    score: Number(Number(row.similarity ?? 0).toFixed(4)),
+  }));
 }
 
 export async function queryHybridTopChunks(
@@ -438,6 +511,30 @@ export async function queryHybridTopChunks(
   queryEmbedding: number[],
   topK = 10
 ): Promise<RetrievedChunk[]> {
+  const supabase = getSupabaseAdmin();
+  if (supabase) {
+    const matches = await querySupabaseVectorMatches({
+      userId,
+      documentId,
+      queryEmbedding,
+      matchCount: Math.max(topK * 4, 40),
+    });
+
+    if (matches.length > 0) {
+      const candidates: HybridCandidateItem[] = matches.map((row) => ({
+        id: String(row.id),
+        documentId: String(row.document_id),
+        documentTitle: row.document_title ?? undefined,
+        filename: row.filename ?? undefined,
+        pageNumber: Number(row.page_number),
+        chunkIndex: Number(row.chunk_index),
+        content: String(row.chunk_text),
+        vectorScore: Number(row.similarity ?? 0),
+      }));
+      return fuseHybridCandidates(candidates, queryText, topK);
+    }
+  }
+
   const rows = db
     .prepare(
       `SELECT dc.id, dc.user_id, dc.document_id, dc.page_number, dc.chunk_index, dc.content, dc.embedding,
@@ -457,6 +554,30 @@ export async function queryHybridTopChunksAcrossAllDocuments(
   queryEmbedding: number[],
   topK = 10
 ): Promise<RetrievedChunk[]> {
+  const supabase = getSupabaseAdmin();
+  if (supabase) {
+    const matches = await querySupabaseVectorMatches({
+      userId,
+      documentId: null,
+      queryEmbedding,
+      matchCount: Math.max(topK * 4, 40),
+    });
+
+    if (matches.length > 0) {
+      const candidates: HybridCandidateItem[] = matches.map((row) => ({
+        id: String(row.id),
+        documentId: String(row.document_id),
+        documentTitle: row.document_title ?? undefined,
+        filename: row.filename ?? undefined,
+        pageNumber: Number(row.page_number),
+        chunkIndex: Number(row.chunk_index),
+        content: String(row.chunk_text),
+        vectorScore: Number(row.similarity ?? 0),
+      }));
+      return fuseHybridCandidates(candidates, queryText, topK);
+    }
+  }
+
   const rows = db
     .prepare(
       `SELECT dc.id, dc.user_id, dc.document_id, dc.page_number, dc.chunk_index, dc.content, dc.embedding,
@@ -476,53 +597,16 @@ export async function queryTopChunks(
   queryEmbedding: number[],
   topK = 4
 ): Promise<RetrievedChunk[]> {
-  if (QDRANT_URL) {
-    try {
-      const res = await fetch(
-        `${QDRANT_URL}/collections/${QDRANT_COLLECTION}/points/search`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            vector: queryEmbedding,
-            limit: topK,
-            with_payload: true,
-            filter: {
-              must: [
-                { key: 'user_id', match: { value: userId } },
-                { key: 'document_id', match: { value: documentId } },
-              ],
-            },
-          }),
-        }
-      );
-
-      if (res.ok) {
-        const data = (await res.json()) as {
-          result?: Array<{
-            id: string;
-            score: number;
-            payload: {
-              document_id: string;
-              page_number: number;
-              chunk_index: number;
-              content: string;
-            };
-          }>;
-        };
-        if (data.result && data.result.length > 0) {
-          return data.result.map((hit) => ({
-            id: String(hit.id),
-            documentId: hit.payload.document_id,
-            pageNumber: hit.payload.page_number,
-            chunkIndex: hit.payload.chunk_index,
-            content: hit.payload.content,
-            score: hit.score,
-          }));
-        }
-      }
-    } catch (err) {
-      console.warn('Qdrant search unavailable, falling back to embedded vector store:', err);
+  const supabase = getSupabaseAdmin();
+  if (supabase) {
+    const matches = await querySupabaseVectorMatches({
+      userId,
+      documentId,
+      queryEmbedding,
+      matchCount: topK,
+    });
+    if (matches.length > 0) {
+      return mapSupabaseMatchesToRetrieved(matches);
     }
   }
 
@@ -550,31 +634,146 @@ export async function queryTopChunks(
   return scored.slice(0, topK);
 }
 
+export async function getDocumentChunksForUser(
+  userId: string,
+  documentId: string
+): Promise<Array<{ page_number: number; chunk_index: number; content: string }>> {
+  const localRows = db
+    .prepare(
+      `SELECT page_number, chunk_index, content
+       FROM document_chunks
+       WHERE user_id = ? AND document_id = ?
+       ORDER BY page_number ASC, chunk_index ASC`
+    )
+    .all(userId, documentId) as Array<{
+    page_number: number;
+    chunk_index: number;
+    content: string;
+  }>;
+
+  if (localRows.length > 0) {
+    return localRows;
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return [];
+
+  const { data, error } = await supabase
+    .from('document_chunks')
+    .select('page_number, chunk_index, chunk_text')
+    .eq('user_id', userId)
+    .eq('document_id', documentId)
+    .order('page_number', { ascending: true })
+    .order('chunk_index', { ascending: true });
+
+  if (error) {
+    throw classifySupabaseError(error, 'chunk lookup');
+  }
+
+  return (data ?? []).map((row) => ({
+    page_number: Number(row.page_number),
+    chunk_index: Number(row.chunk_index),
+    content: String(row.chunk_text),
+  }));
+}
+
+export async function getDocumentChunksByPagesForUser(
+  userId: string,
+  documentId: string,
+  pages: number[],
+  limit = 12
+): Promise<Array<{ page_number: number; chunk_index: number; content: string }>> {
+  if (pages.length === 0) return [];
+  const placeholders = pages.map(() => '?').join(',');
+  const localRows = db
+    .prepare(
+      `SELECT page_number, chunk_index, content
+       FROM document_chunks
+       WHERE user_id = ? AND document_id = ? AND page_number IN (${placeholders})
+       ORDER BY page_number ASC, chunk_index ASC
+       LIMIT ?`
+    )
+    .all(userId, documentId, ...pages, limit) as Array<{
+    page_number: number;
+    chunk_index: number;
+    content: string;
+  }>;
+
+  if (localRows.length > 0) {
+    return localRows;
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return [];
+
+  const { data, error } = await supabase
+    .from('document_chunks')
+    .select('page_number, chunk_index, chunk_text')
+    .eq('user_id', userId)
+    .eq('document_id', documentId)
+    .in('page_number', pages)
+    .order('page_number', { ascending: true })
+    .order('chunk_index', { ascending: true })
+    .limit(limit);
+
+  if (error) {
+    throw classifySupabaseError(error, 'page chunk lookup');
+  }
+
+  return (data ?? []).map((row) => ({
+    page_number: Number(row.page_number),
+    chunk_index: Number(row.chunk_index),
+    content: String(row.chunk_text),
+  }));
+}
+
+export async function getDocumentChunkCountForUser(
+  userId: string,
+  documentId: string
+): Promise<number> {
+  const row = db
+    .prepare('SELECT COUNT(*) AS cnt FROM document_chunks WHERE user_id = ? AND document_id = ?')
+    .get(userId, documentId) as { cnt: number } | undefined;
+
+  if (row && row.cnt > 0) {
+    return row.cnt;
+  }
+
+  const supabase = getSupabaseAdmin();
+  if (!supabase) return 0;
+
+  const { count, error } = await supabase
+    .from('document_chunks')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId)
+    .eq('document_id', documentId);
+
+  if (error) {
+    throw classifySupabaseError(error, 'chunk count lookup');
+  }
+
+  return count ?? 0;
+}
+
 export async function deleteDocumentVectors(
   userId: string,
   documentId: string
 ): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  if (supabase) {
+    const { error } = await supabase
+      .from('document_chunks')
+      .delete()
+      .eq('user_id', userId)
+      .eq('document_id', documentId);
+
+    if (error) {
+      throw classifySupabaseError(error, 'delete');
+    }
+  }
+
   db.prepare(`DELETE FROM document_chunks WHERE user_id = ? AND document_id = ?`).run(
     userId,
     documentId
   );
-
-  if (QDRANT_URL) {
-    try {
-      await fetch(`${QDRANT_URL}/collections/${QDRANT_COLLECTION}/points/delete?wait=true`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filter: {
-            must: [
-              { key: 'user_id', match: { value: userId } },
-              { key: 'document_id', match: { value: documentId } },
-            ],
-          },
-        }),
-      });
-    } catch {
-      // Ignore Qdrant cleanup errors when optional Qdrant is unreachable
-    }
-  }
 }

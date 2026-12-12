@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import path from 'path';
 import { db } from './db.ts';
 
-export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024; // 20 MB
+export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 export const QUESTIONS_LIMIT_PER_HOUR = 30;
 export const QUESTIONS_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 export const UPLOADS_LIMIT_PER_DAY = 10;
@@ -108,7 +108,7 @@ export function validateUploadedFileBuffer(
   }
 
   if (buffer.length > MAX_UPLOAD_BYTES) {
-    return { valid: false, error: 'Maximum file size allowed is 20 MB.' };
+    return { valid: false, error: 'Maximum file size allowed is 50 MB.' };
   }
 
   if (fileType === 'pdf') {

@@ -46,15 +46,16 @@ flowchart TB
     subgraph Server ["Express + Node.js API Server (server.ts)"]
         AuthMW["Firebase ID Token Verifier<br/>& Session Middleware"]
         RateLimit["Per-User Rate Limiter<br/>(30 questions/hr, 10 uploads/24h)"]
-        Validator["File Magic-Byte Validator<br/>& Input Sanitizer (<= 20 MB)"]
+        Validator["File Magic-Byte Validator<br/>& Input Sanitizer (<= 50 MB)"]
         Ingest["Document Parser & Chunker<br/>(PDF.js / Mammoth DOCX / TXT / 800-char overlap)"]
         HybridSearch["Hybrid Retriever<br/>(Cosine Vector + BM25 Top-10 Merge)"]
         EvalRunner["RAG Evaluation Runner<br/>(SSE Streaming + LLM Grader)"]
     end
 
-    subgraph Storage ["Local Persistence & Cloud Services"]
-        SQLite["better-sqlite3 Database<br/>(Documents, Chunks + Embeddings, Chats, Quizzes, Evaluations, Usage)"]
-        Gemini["Google Gemini API (@google/genai)<br/>• gemini-embedding-2 (Paced 80 req/min)<br/>• gemini-4-hydrogen (Primary)<br/>• gemini-3.5-flash-lite (Fallback)"]
+    subgraph Storage ["Persistence, Vector Search & Cloud Services"]
+        SupabasePG["Supabase PostgreSQL + pgvector<br/>(document_chunks · vector(3072) + halfvec HNSW)"]
+        SQLite["better-sqlite3 Database<br/>(Documents Metadata, Server Chats, Quizzes, Evaluations, Usage)"]
+        Gemini["Google Gemini API (@google/genai)<br/>• gemini-embedding-2 (3072-dim, Paced 80 req/min)<br/>• gemini-4-hydrogen (Primary)<br/>• gemini-3.5-flash-lite (Fallback)"]
         FirestoreDB["Cloud Firestore & Security Rules<br/>(Owner-strict /users/{uid}/...)"]
     end
 
@@ -66,9 +67,11 @@ flowchart TB
 
     AuthMW --> RateLimit --> Validator
     Validator --> Ingest --> Gemini
+    Ingest --> SupabasePG
     Ingest --> SQLite
 
     RateLimit --> HybridSearch
+    HybridSearch <--> SupabasePG
     HybridSearch <--> SQLite
     HybridSearch -->|"Top 10 -> Rerank Top 4"| Gemini
     EvalRunner --> HybridSearch
@@ -85,10 +88,11 @@ flowchart TB
 | **Frontend** | React 19, TypeScript, Vite 8 | Single-page workspace UI and state management |
 | **Styling & UI** | Tailwind CSS v4 (`@tailwindcss/vite`), Lucide React, Motion | Utility-first light/dark styling, icons, flashcard animations |
 | **PDF & File Tooling** | `pdfjs-dist`, `mammoth`, `jsPDF` | PDF rendering/text-layer highlighting, DOCX text parsing, PDF report export |
-| **Backend Server** | Node.js, Express 4, `tsx`, `multer` | API routes, chunked file uploads, SSE streaming, security headers |
-| **Local Database & Vector Store** | `better-sqlite3` | Document chunks, float32 embedding vectors, chats, quizzes, evaluation runs, rate-limit logs |
+| **Backend Server** | Node.js, Express 4, `multer` | API routes, chunked file uploads, SSE streaming, security headers |
+| **Vector Database** | Supabase PostgreSQL + `pgvector` (`@supabase/supabase-js`) | Persistent 3072-dim `gemini-embedding-2` chunk vectors, HNSW (`halfvec`) similarity search |
+| **Local Metadata Store** | `better-sqlite3` | Document metadata, local fallback vectors, server chat/quiz caches, rate-limit logs |
 | **Authentication & Cloud Sync** | Firebase Auth + Cloud Firestore (`firebase`, `firebase-admin`) | Email/password auth, email verification, per-user Firestore persistence & strict rules |
-| **AI Models** | `@google/genai` (`gemini-embedding-2`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite`) | Text embeddings, Vision OCR, query rewriting, chunk reranking, grounded Q&A, quizzes, grading |
+| **AI Models** | `@google/genai` (`gemini-embedding-2`, `gemini-4-hydrogen`, `gemini-3.5-flash-lite`) | 3072-dim embeddings, Vision OCR, query rewriting, chunk reranking, grounded Q&A, quizzes, grading |
 
 ---
 
@@ -134,19 +138,74 @@ flowchart TB
 
 ## Environment Variables
 
-| Variable | Required | Description |
-| :--- | :--- | :--- |
-| `GEMINI_API_KEY` | Yes | Server-side Google Gemini API key (never exposed to client bundles). |
-| `APP_URL` | Optional | Public URL of the deployed StudyMate AI instance. |
-| `PORT` | Optional | HTTP server port (defaults to `3000`). |
-| `JWT_SECRET` | Optional | Secret for fallback local session tokens when Firebase ID tokens are not used. |
+| Variable | Required | Where | Description |
+| :--- | :--- | :--- | :--- |
+| `GEMINI_API_KEY` | Yes | Backend (Render) | Server-side Google Gemini API key (never exposed to client bundles). |
+| `SUPABASE_URL` | Yes (Vector DB) | Backend (Render) | Supabase project URL for PostgreSQL + `pgvector` chunk storage & search. |
+| `SUPABASE_SERVICE_ROLE_KEY` | Yes (Vector DB) | Backend (Render) | Supabase server-only service role key (never use `VITE_` or expose to browser). |
+| `CORS_ORIGINS` | Yes (Split Deploy) | Backend (Render) | Comma-separated allowed frontend origins, e.g. `https://your-app.vercel.app,http://localhost:3000,http://localhost:5173`. |
+| `ALLOW_VERCEL_PREVIEWS` | Optional | Backend (Render) | Set to `"true"` to also permit `https://*.vercel.app` preview deployment origins. |
+| `FIREBASE_PROJECT_ID` | Optional | Backend (Render) | Firebase project ID override for `verifyIdToken()` (defaults to `firebase-applet-config.json`). |
+| `DATA_DIR` | Recommended (Render) | Backend (Render) | Directory for `studymate.db` and temporary chunk uploads (e.g. `/var/data` when using a Render Persistent Disk; defaults to `./data`). |
+| `SESSION_SECRET` | Optional | Backend (Render) | Secret for fallback local HMAC session tokens (Firebase ID tokens are stateless and do not require it). |
+| `PORT` | Auto on Render | Backend (Render) | HTTP listen port (`server.ts` binds `0.0.0.0:process.env.PORT`, defaulting to `3000` locally). |
+| `VITE_API_BASE_URL` | Yes (Split Deploy) | Frontend (Vercel) | Public HTTPS origin of your deployed Render backend (no trailing slash), e.g. `https://studymate-ai-api.onrender.com`. |
+
+---
+
+## Production Deployment (Supabase pgvector + Render Backend + Vercel Frontend)
+
+Vercel builds only the static React/Vite frontend (`dist/`), so `server.ts` must be deployed separately as a persistent Node.js Web Service on **Render** (via `render.yaml` or manual setup), backed by **Supabase PostgreSQL + pgvector** for vector storage and **Firebase Auth + Firestore** for authentication and study data.
+
+### 1. Initialize Supabase PostgreSQL + `pgvector`
+
+1. Create a project in [Supabase](https://supabase.com) and open **SQL Editor**.
+2. Run the SQL migration file `supabase/migrations/001_pgvector_document_chunks.sql` verbatim:
+   - Enables `pgvector` (`CREATE EXTENSION IF NOT EXISTS vector;`).
+   - Creates `public.document_chunks` with `user_id`, `document_id`, `document_title`, `filename`, `page_number`, `chunk_index`, `chunk_text`, and `embedding vector(3072)` (exact dimension of `gemini-embedding-2`).
+   - Creates an HNSW cosine index using `(embedding::halfvec(3072)) halfvec_cosine_ops` (required because standard `vector` indexes cap at 2,000 dimensions while `halfvec` indexes support up to 4,000 dimensions).
+   - Enables Row Level Security (`RLS`) and creates the `public.match_document_chunks(...)` RPC scoped strictly by `p_user_id`.
+3. Copy **Project URL** (`SUPABASE_URL`) and **service_role secret** (`SUPABASE_SERVICE_ROLE_KEY`) from **Supabase → Project Settings → API** (server-side only).
+
+### 2. Deploy the Express Backend on Render
+
+1. Create a **New Web Service** on Render connected to `VAMSHIRAJBAIKADI/StudyMateAI`.
+2. Configure the service (or deploy directly with `render.yaml`):
+   - **Runtime**: `Node` (Node `>= 22.18.0` via `package.json` `engines`)
+   - **Build Command**: `npm install`
+   - **Start Command**: `npm start` (runs `node server.ts`)
+   - **Health Check Path**: `/api/health`
+3. Add the Render environment variables:
+   - `NODE_ENV` = `production`
+   - `GEMINI_API_KEY` = *(your Google Gemini API key)*
+   - `SUPABASE_URL` = *(your Supabase Project URL)*
+   - `SUPABASE_SERVICE_ROLE_KEY` = *(your Supabase `service_role` key — backend only)*
+   - `CORS_ORIGINS` = `https://<your-vercel-domain>.vercel.app,http://localhost:3000,http://localhost:5173`
+   - *(Optional)* `ALLOW_VERCEL_PREVIEWS` = `true` if testing `*.vercel.app` preview URLs
+   - *(Optional)* `DATA_DIR` = `/var/data` *(recommended on a paid Render instance with a Persistent Disk mounted at `/var/data`)*
+   - *(Optional)* `SESSION_SECRET` = *(auto-generated random secret)*
+4. Deploy and verify `https://<your-render-service>.onrender.com/api/health` returns `200 OK` with `"supabaseVectorConfigured": true`.
+
+### 3. Connect the Frontend on Vercel
+
+1. In **Vercel Project Settings → Environment Variables**, add:
+   - `VITE_API_BASE_URL` = `https://<your-render-service>.onrender.com` *(no trailing slash)*
+2. Trigger a **Redeploy** on Vercel (`npm run build` bakes `VITE_API_BASE_URL` into `dist/`).
+3. Ensure your Vercel domain is listed under **Firebase Console → Authentication → Settings → Authorized domains**.
+
+### 4. Render Persistence & Scaling Notes
+
+- **Vector Chunks vs. SQLite Metadata**: Document chunks and 3072-dim embeddings persist durably in **Supabase PostgreSQL + pgvector**, and user profiles, chats, summaries, flashcards, quizzes, and evaluation runs persist in **Firebase Firestore**. However, `documents` metadata, rate-limit `usage_events`, and server chat/quiz SQLite tables still reside in `${DATA_DIR}/studymate.db` — mount a Render Persistent Disk and set `DATA_DIR=/var/data` so `studymate.db` survives Render restarts/redeploys.
+- **Single-Instance State**: Chunked uploads (`/api/documents/upload/{init,chunk,complete}`) track active uploads in an in-memory `uploadSessions` Map and write `.part` chunks to `${DATA_DIR}/uploads` before indexing, and `activeEvaluations` tracks in-flight evaluations in memory. Keep the Render backend at **1 instance** unless migrating upload sessions to sticky sessions or direct object storage.
+- **Client-Side PDF Previews**: Original PDF binaries for the PDF.js viewer are cached in the browser's IndexedDB (`src/utils/pdfStorage.ts`), falling back to extracted page text from SQLite/Supabase if opened on another device.
+- **Free-Tier Cold Starts**: Render's free web service spins down after inactivity (~30–60s cold start on the first request).
 
 ---
 
 ## RAG Pipeline Explained Step by Step
 
 1. **Upload & Validation (`server/security.ts`, `server/pdf.ts`)**
-   - Files are uploaded in 4 MB chunks up to a strict **20 MB** maximum.
+   - Files are uploaded in 4 MB chunks up to a strict **50 MB** maximum.
    - Server validates extensions, MIME types, and binary magic bytes (PDF `%PDF`, DOCX ZIP header `PK\x03\x04`, or UTF-8 TXT without null bytes).
    - Daily upload quota is enforced at **10 uploads per 24 hours per user**.
 
@@ -204,6 +263,6 @@ StudyMate AI includes an interactive evaluation harness under **Settings → Eva
 ## Future Improvements
 
 - **Cloud Object Storage for Raw PDFs**: Sync original PDF binaries to Cloud Storage for seamless cross-device PDF.js rendering.
-- **Dedicated Vector Index Extension**: Migrate embedding storage to `sqlite-vec` or `pgvector` for sub-millisecond ANN retrieval at larger corpus scales.
+- **Vector Index**: 3072-dim `gemini-embedding-2` embeddings are stored in Supabase PostgreSQL (`pgvector`) with an HNSW `halfvec(3072)` cosine index (with local SQLite fallback when Supabase env vars are omitted).
 - **Automated Regression CI**: Export/import benchmark JSON suites directly from CLI scripts for automated CI evaluation on chunking or prompt changes.
 - **Collaborative Study Decks**: Optional shareable read-only flashcard decks and group study rooms backed by Firestore access lists.

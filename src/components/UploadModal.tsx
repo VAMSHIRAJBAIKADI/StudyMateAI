@@ -26,7 +26,7 @@ interface UploadModalProps {
   }) => void;
 }
 
-const MAX_SIZE_BYTES = 20 * 1024 * 1024;
+const MAX_SIZE_BYTES = 50 * 1024 * 1024;
 const ALLOWED_EXTENSIONS = ['.pdf', '.docx', '.txt'] as const;
 const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
@@ -181,7 +181,7 @@ export function UploadModal({ usage, onClose, onUploaded, onNotify }: UploadModa
     }
 
     if (file.size > MAX_SIZE_BYTES) {
-      const msg = 'Maximum file size allowed is 20 MB.';
+      const msg = 'Maximum file size allowed is 50 MB.';
       setError(msg);
       onNotify({ type: 'error', title: 'File too large', description: msg });
       return;
@@ -270,7 +270,7 @@ export function UploadModal({ usage, onClose, onUploaded, onNotify }: UploadModa
               Add study document
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-              PDF, DOCX, or TXT up to 20 MB
+              PDF, DOCX, or TXT up to 50 MB
               {usage
                 ? ` · ${usage.uploads.used}/${usage.uploads.limit} uploads today`
                 : ''}

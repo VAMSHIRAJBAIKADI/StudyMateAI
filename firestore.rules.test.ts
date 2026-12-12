@@ -72,13 +72,13 @@ const assertions: Array<{ name: string; test: () => boolean }> = [
       rules.includes('match /users/{userId}/evaluations/{runId}'),
   },
   {
-    name: 'Storage rules enforce default deny, auth, uid ownership, 20MB limit, and PDF/DOCX/TXT types',
+    name: 'Storage rules enforce default deny, auth, uid ownership, 50MB limit, and PDF/DOCX/TXT types',
     test: () =>
       storageRules.includes('match /{allPaths=**}') &&
       storageRules.includes('allow read, write: if false;') &&
       storageRules.includes('request.auth != null') &&
       storageRules.includes('request.auth.uid == userId') &&
-      storageRules.includes('20 * 1024 * 1024') &&
+      storageRules.includes('50 * 1024 * 1024') &&
       storageRules.includes('application/pdf') &&
       storageRules.includes('application/vnd.openxmlformats-officedocument.wordprocessingml.document') &&
       storageRules.includes('text/plain'),

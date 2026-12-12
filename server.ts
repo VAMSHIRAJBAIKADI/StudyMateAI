@@ -7,6 +7,7 @@ import path from 'path';
 import {
   clearSessionCookie,
   hashPassword,
+  isFirebaseAuthConfigured,
   requireAuth,
   setSessionCookie,
   signSessionToken,
@@ -14,6 +15,7 @@ import {
   type AuthenticatedRequest,
 } from './server/auth.ts';
 import {
+  DATA_DIR,
   db,
   type ChatMessageRow,
   type ChatSessionRow,
@@ -66,18 +68,122 @@ import {
 } from './server/security.ts';
 import {
   deleteDocumentVectors,
+  getDocumentChunkCountForUser,
+  getDocumentChunksByPagesForUser,
+  getDocumentChunksForUser,
+  isSupabaseConfigured,
   queryHybridTopChunks,
   queryHybridTopChunksAcrossAllDocuments,
   saveDocumentWithVectors,
+  SupabaseVectorError,
 } from './server/vectorStore.ts';
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_CHUNK_BYTES = 6 * 1024 * 1024; // 6 MB per chunk request (safe under proxy limits)
-const UPLOAD_TEMP_DIR = path.resolve(process.cwd(), 'data', 'uploads');
+const UPLOAD_TEMP_DIR = path.join(DATA_DIR, 'uploads');
 fs.mkdirSync(UPLOAD_TEMP_DIR, { recursive: true });
 
 app.set('trust proxy', 1);
+
+function normalizeOrigin(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    try {
+      return new URL(trimmed).origin;
+    } catch {
+      return null;
+    }
+  }
+  return `https://${trimmed}`;
+}
+
+function getConfiguredCorsOrigins(): Set<string> {
+  const origins = new Set<string>();
+  const rawList = [
+    process.env.CORS_ORIGINS || '',
+    process.env.FRONTEND_URL || '',
+    process.env.APP_URL || '',
+    process.env.VERCEL_URL || '',
+    process.env.VERCEL_PROJECT_PRODUCTION_URL || '',
+  ]
+    .join(',')
+    .split(',');
+
+  for (const entry of rawList) {
+    const normalized = normalizeOrigin(entry);
+    if (normalized) origins.add(normalized);
+  }
+  return origins;
+}
+
+function isAllowedCorsOrigin(origin: string, req: Request): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return false;
+  }
+
+  // Always allow same-host origin
+  const rawHost = (req.headers['x-forwarded-host'] || req.headers.host) as string | undefined;
+  const host = rawHost ? rawHost.split(',')[0].trim().toLowerCase() : undefined;
+  if (host && parsed.host.toLowerCase() === host) {
+    return true;
+  }
+
+  // Allow localhost in local non-production runs
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+  ) {
+    return true;
+  }
+
+  const configured = getConfiguredCorsOrigins();
+  if (configured.has(parsed.origin)) {
+    return true;
+  }
+
+  // Optional Vercel preview subdomain allowance when explicitly enabled by deployer
+  if (
+    process.env.ALLOW_VERCEL_PREVIEWS === 'true' &&
+    parsed.protocol === 'https:' &&
+    parsed.hostname.endsWith('.vercel.app')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const origin = req.headers.origin;
+  if (origin && isAllowedCorsOrigin(origin, req)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Authorization, Content-Type, X-Requested-With, X-Upload-Id, X-Chunk-Offset'
+    );
+    res.setHeader('Access-Control-Expose-Headers', 'Retry-After');
+  }
+
+  if (req.method === 'OPTIONS') {
+    if (origin && !isAllowedCorsOrigin(origin, req)) {
+      res.status(403).json({ error: 'Origin not allowed by CORS.' });
+      return;
+    }
+    res.status(204).end();
+    return;
+  }
+
+  next();
+});
+
 app.use(express.json({ limit: '10mb' }));
 
 const upload = multer({
@@ -89,13 +195,13 @@ const upload = multer({
     if (detected) {
       cb(null, true);
     } else {
-      cb(new Error('Only PDF, DOCX, and TXT files up to 20 MB are supported.'));
+      cb(new Error('Only PDF, DOCX, and TXT files up to 50 MB are supported.'));
     }
   },
 });
 
 function formatErrorMessage(err: unknown): string {
-  if (err instanceof QuizGenerationError) {
+  if (err instanceof QuizGenerationError || err instanceof SupabaseVectorError) {
     return err.message;
   }
   if (err instanceof Error) {
@@ -198,6 +304,20 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
 app.post('/api/auth/logout', (req: Request, res: Response) => {
   clearSessionCookie(req, res);
   res.json({ ok: true });
+});
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({
+    ok: true,
+    status: 'healthy',
+    maxUploadBytes: MAX_UPLOAD_BYTES,
+    maxUploadMb: Math.round(MAX_UPLOAD_BYTES / (1024 * 1024)),
+    firebaseAuthConfigured: isFirebaseAuthConfigured(),
+    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    supabaseVectorConfigured: isSupabaseConfigured(),
+    persistentDataDirConfigured: Boolean(process.env.DATA_DIR?.trim()),
+    timestamp: new Date().toISOString(),
+  });
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -372,7 +492,7 @@ app.post('/api/documents/upload/init', requireAuth, async (req: AuthenticatedReq
 
     const fileType = detectSupportedFileType(filename, mimeType);
     if (!fileType) {
-      res.status(400).json({ error: 'Only PDF, DOCX, and TXT files up to 20 MB are supported.' });
+      res.status(400).json({ error: 'Only PDF, DOCX, and TXT files up to 50 MB are supported.' });
       return;
     }
 
@@ -382,7 +502,7 @@ app.post('/api/documents/upload/init', requireAuth, async (req: AuthenticatedReq
     }
 
     if (fileSize > MAX_UPLOAD_BYTES) {
-      res.status(413).json({ error: 'Maximum file size allowed is 20 MB.' });
+      res.status(413).json({ error: 'Maximum file size allowed is 50 MB.' });
       return;
     }
 
@@ -445,7 +565,7 @@ app.post(
       if (nextBytes > MAX_UPLOAD_BYTES || nextBytes > session.expectedSize) {
         uploadSessions.delete(uploadId);
         await fs.promises.unlink(session.tempPath).catch(() => undefined);
-        res.status(413).json({ error: 'Maximum file size allowed is 20 MB.' });
+        res.status(413).json({ error: 'Maximum file size allowed is 50 MB.' });
         return;
       }
 
@@ -572,7 +692,7 @@ app.post('/api/documents/upload/complete', requireAuth, async (req: Authenticate
     }
 
     if (session.expectedSize > MAX_UPLOAD_BYTES) {
-      res.status(413).json({ error: 'Maximum file size allowed is 20 MB.' });
+      res.status(413).json({ error: 'Maximum file size allowed is 50 MB.' });
       return;
     }
 
@@ -678,7 +798,7 @@ app.post(
     upload.single('file')(req, res, (err) => {
       if (err) {
         if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
-          res.status(413).json({ error: 'Maximum file size allowed is 20 MB.' });
+          res.status(413).json({ error: 'Maximum file size allowed is 50 MB.' });
           return;
         }
         res.status(400).json({ error: err.message || 'File upload failed.' });
@@ -697,14 +817,14 @@ app.post(
       }
 
       if (file.size > MAX_UPLOAD_BYTES) {
-        res.status(413).json({ error: 'Maximum file size allowed is 20 MB.' });
+        res.status(413).json({ error: 'Maximum file size allowed is 50 MB.' });
         return;
       }
 
       const cleanFilename = sanitizeFilename(file.originalname, '');
       const fileType = detectSupportedFileType(cleanFilename, file.mimetype);
       if (!fileType) {
-        res.status(400).json({ error: 'Only PDF, DOCX, and TXT files up to 20 MB are supported.' });
+        res.status(400).json({ error: 'Only PDF, DOCX, and TXT files up to 50 MB are supported.' });
         return;
       }
 
@@ -765,52 +885,47 @@ app.post(
   }
 );
 
-app.get('/api/documents/:id/pages', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const docId = String(req.params.id);
-  if (!isSafeId(docId)) {
-    res.status(400).json({ error: 'Invalid document identifier.' });
-    return;
+app.get('/api/documents/:id/pages', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const docId = String(req.params.id);
+    if (!isSafeId(docId)) {
+      res.status(400).json({ error: 'Invalid document identifier.' });
+      return;
+    }
+
+    const doc = db
+      .prepare('SELECT id, title, file_type, page_count FROM documents WHERE id = ? AND user_id = ?')
+      .get(docId, req.user!.id) as
+      | { id: string; title: string; file_type: string; page_count: number }
+      | undefined;
+
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+
+    const rows = await getDocumentChunksForUser(req.user!.id, docId);
+
+    const pageMap = new Map<number, string[]>();
+    for (const row of rows) {
+      const list = pageMap.get(row.page_number) ?? [];
+      list.push(row.content);
+      pageMap.set(row.page_number, list);
+    }
+
+    const pages = Array.from(pageMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([pageNumber, chunks]) => ({
+        pageNumber,
+        text: chunks.join('\n\n'),
+      }));
+
+    res.json({ document: doc, pages });
+  } catch (err) {
+    const status = err instanceof SupabaseVectorError ? err.statusCode : 500;
+    console.error('Document pages lookup error:', err);
+    res.status(status).json({ error: formatErrorMessage(err) });
   }
-
-  const doc = db
-    .prepare('SELECT id, title, file_type, page_count FROM documents WHERE id = ? AND user_id = ?')
-    .get(docId, req.user!.id) as
-    | { id: string; title: string; file_type: string; page_count: number }
-    | undefined;
-
-  if (!doc) {
-    res.status(404).json({ error: 'Document not found.' });
-    return;
-  }
-
-  const rows = db
-    .prepare(
-      `SELECT page_number, chunk_index, content
-       FROM document_chunks
-       WHERE user_id = ? AND document_id = ?
-       ORDER BY page_number ASC, chunk_index ASC`
-    )
-    .all(req.user!.id, docId) as Array<{
-    page_number: number;
-    chunk_index: number;
-    content: string;
-  }>;
-
-  const pageMap = new Map<number, string[]>();
-  for (const row of rows) {
-    const list = pageMap.get(row.page_number) ?? [];
-    list.push(row.content);
-    pageMap.set(row.page_number, list);
-  }
-
-  const pages = Array.from(pageMap.entries())
-    .sort((a, b) => a[0] - b[0])
-    .map(([pageNumber, chunks]) => ({
-      pageNumber,
-      text: chunks.join('\n\n'),
-    }));
-
-  res.json({ document: doc, pages });
 });
 
 app.delete('/api/documents/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -835,8 +950,11 @@ app.delete('/api/documents/:id', requireAuth, async (req: AuthenticatedRequest, 
 
     res.json({ ok: true });
   } catch (err) {
+    const status = err instanceof SupabaseVectorError ? err.statusCode : 500;
     console.error('Delete document error:', err);
-    res.status(500).json({ error: 'Failed to delete document.' });
+    res.status(status).json({
+      error: err instanceof SupabaseVectorError ? err.message : 'Failed to delete document.',
+    });
   }
 });
 
@@ -901,14 +1019,7 @@ app.post('/api/documents/:id/summary', requireAuth, async (req: AuthenticatedReq
       return;
     }
 
-    const allChunks = db
-      .prepare(
-        `SELECT page_number, content
-         FROM document_chunks
-         WHERE user_id = ? AND document_id = ?
-         ORDER BY chunk_index ASC`
-      )
-      .all(userId, docId) as Array<{ page_number: number; content: string }>;
+    const allChunks = await getDocumentChunksForUser(userId, docId);
 
     if (allChunks.length === 0) {
       res.status(400).json({ error: 'Document has no indexed text chunks to summarize.' });
@@ -951,7 +1062,12 @@ app.post('/api/documents/:id/summary', requireAuth, async (req: AuthenticatedReq
   } catch (err) {
     const msg = formatErrorMessage(err);
     console.error('[Summary] Generation failed:', msg);
-    const status = msg.includes('429') || msg.includes('rate limit') ? 429 : 500;
+    const status =
+      err instanceof SupabaseVectorError
+        ? err.statusCode
+        : msg.includes('429') || msg.includes('rate limit')
+          ? 429
+          : 500;
     res.status(status).json({ error: msg });
   }
 });
@@ -980,14 +1096,7 @@ app.post('/api/flashcards/generate', requireAuth, async (req: AuthenticatedReque
       return;
     }
 
-    const allChunks = db
-      .prepare(
-        `SELECT page_number, content
-         FROM document_chunks
-         WHERE user_id = ? AND document_id = ?
-         ORDER BY chunk_index ASC`
-      )
-      .all(userId, documentId) as Array<{ page_number: number; content: string }>;
+    const allChunks = await getDocumentChunksForUser(userId, documentId);
 
     if (allChunks.length === 0) {
       res.status(400).json({ error: 'Document has no indexed text chunks.' });
@@ -1009,7 +1118,12 @@ app.post('/api/flashcards/generate', requireAuth, async (req: AuthenticatedReque
   } catch (err) {
     const msg = formatErrorMessage(err);
     console.error('[Flashcards] Generation failed:', msg);
-    const status = msg.includes('429') || msg.includes('rate limit') ? 429 : 500;
+    const status =
+      err instanceof SupabaseVectorError
+        ? err.statusCode
+        : msg.includes('429') || msg.includes('rate limit')
+          ? 429
+          : 500;
     res.status(status).json({ error: msg });
   }
 });
@@ -1324,6 +1438,12 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
     });
     res.end();
   } catch (err) {
+    if (err instanceof SupabaseVectorError) {
+      console.error(`[Chat] Vector database error (status=${err.statusCode}, code=${err.code || 'DB_ERROR'}): ${err.message}`);
+      sendEvent('error', { error: err.message });
+      res.end();
+      return;
+    }
     const classified = classifyGeminiError(err);
     console.error(`[Chat] Stream error (status=${classified.statusCode}, category=${classified.category}): ${classified.message}`);
     sendEvent('error', { error: classified.message });
@@ -1462,13 +1582,7 @@ app.post('/api/quizzes/generate', requireAuth, async (req: AuthenticatedRequest,
 
     console.info(`[Quiz] Selected document verified (documentId=${doc.id}, title="${doc.title}").`);
 
-    const allChunks = db
-      .prepare(
-        `SELECT page_number, content FROM document_chunks
-         WHERE user_id = ? AND document_id = ?
-         ORDER BY chunk_index ASC`
-      )
-      .all(userId, documentId) as Array<{ page_number: number; content: string }>;
+    const allChunks = await getDocumentChunksForUser(userId, documentId);
 
     if (allChunks.length === 0) {
       console.warn(`[Quiz] Document has no indexed chunks (documentId=${documentId}).`);
@@ -1557,7 +1671,7 @@ app.post('/api/quizzes/generate', requireAuth, async (req: AuthenticatedRequest,
     }
   } catch (err) {
     const status =
-      err instanceof QuizGenerationError
+      err instanceof QuizGenerationError || err instanceof SupabaseVectorError
         ? err.statusCode
         : err instanceof Error && (err.message.includes('timed out') || err.message.includes('AbortError'))
           ? 504
@@ -1720,20 +1834,7 @@ app.post('/api/quizzes/weak-areas', requireAuth, async (req: AuthenticatedReques
       });
     }
     if (citedPages.length > 0) {
-      const placeholders = citedPages.map(() => '?').join(',');
-      const pageRows = db
-        .prepare(
-          `SELECT page_number, chunk_index, content
-           FROM document_chunks
-           WHERE user_id = ? AND document_id = ? AND page_number IN (${placeholders})
-           ORDER BY page_number ASC, chunk_index ASC
-           LIMIT 12`
-        )
-        .all(userId, documentId, ...citedPages) as Array<{
-        page_number: number;
-        chunk_index: number;
-        content: string;
-      }>;
+      const pageRows = await getDocumentChunksByPagesForUser(userId, documentId, citedPages, 12);
       for (const row of pageRows) {
         const key = `${row.page_number}:${row.chunk_index}`;
         if (!chunkMap.has(key)) {
@@ -1804,7 +1905,7 @@ app.post('/api/quizzes/weak-areas', requireAuth, async (req: AuthenticatedReques
     }
   } catch (err) {
     const status =
-      err instanceof QuizGenerationError
+      err instanceof QuizGenerationError || err instanceof SupabaseVectorError
         ? err.statusCode
         : err instanceof Error && (err.message.includes('timed out') || err.message.includes('AbortError'))
           ? 504
@@ -2079,11 +2180,16 @@ app.post('/api/evaluations/run', requireAuth, async (req: AuthenticatedRequest, 
     return;
   }
 
-  const chunkCountRow = db
-    .prepare('SELECT COUNT(*) AS cnt FROM document_chunks WHERE user_id = ? AND document_id = ?')
-    .get(userId, documentId) as { cnt: number };
+  let chunkCount = 0;
+  try {
+    chunkCount = await getDocumentChunkCountForUser(userId, documentId);
+  } catch (err) {
+    const status = err instanceof SupabaseVectorError ? err.statusCode : 500;
+    res.status(status).json({ error: formatErrorMessage(err) });
+    return;
+  }
 
-  if (!chunkCountRow || chunkCountRow.cnt === 0) {
+  if (chunkCount === 0) {
     res.status(400).json({ error: 'Selected document has no indexed text chunks.' });
     return;
   }
@@ -2241,6 +2347,12 @@ app.post('/api/evaluations/run', requireAuth, async (req: AuthenticatedRequest, 
     sendEvent('done', { run: serializeEvaluationRunRow(savedRow) });
     res.end();
   } catch (err) {
+    if (err instanceof SupabaseVectorError) {
+      console.error(`[Evaluation] Vector database error (status=${err.statusCode}): ${err.message}`);
+      sendEvent('error', { error: err.message });
+      res.end();
+      return;
+    }
     const classified = classifyGeminiError(err);
     console.error(`[Evaluation] Run failed (status=${classified.statusCode}): ${classified.message}`);
     sendEvent('error', { error: classified.message });
@@ -2269,6 +2381,11 @@ app.delete('/api/evaluations/:id', requireAuth, (req: AuthenticatedRequest, res:
   res.json({ ok: true });
 });
 
+// Keep API 404s JSON rather than falling through to SPA HTML
+app.all('/api/*', (_req: Request, res: Response) => {
+  res.status(404).json({ error: 'API endpoint not found.' });
+});
+
 // ---------- Vite / Static Serving ----------
 
 async function startServer() {
@@ -2281,10 +2398,21 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    if (fs.existsSync(indexHtmlPath)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(indexHtmlPath);
+      });
+    } else {
+      app.get('/', (_req, res) => {
+        res.json({
+          ok: true,
+          service: 'StudyMate AI Backend API',
+          health: '/api/health',
+        });
+      });
+    }
   }
 
   app.listen(PORT, '0.0.0.0', () => {
