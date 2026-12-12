@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { deleteDocument, fetchDocuments, setAuthToken } from './api';
+import { deleteDocument, fetchDocuments, fetchUsage, setAuthToken } from './api';
 import { AuthScreen } from './components/AuthScreen';
 import { ChatView } from './components/ChatView';
 import { FlashcardsView } from './components/FlashcardsView';
@@ -24,10 +24,14 @@ import { HistoryView } from './components/HistoryView';
 import { QuizzesView } from './components/QuizzesView';
 import { SettingsView } from './components/SettingsView';
 import { SourcePanel, type ActiveCitationState } from './components/SourcePanel';
+import { SummaryModal } from './components/SummaryModal';
 import { ToastContainer } from './components/ToastContainer';
 import { UploadModal } from './components/UploadModal';
 import {
   auth,
+  deleteDocumentChatFromFirestore,
+  deleteDocumentFlashcardsFromFirestore,
+  deleteDocumentSummaryFromFirestore,
   loadThemePreference,
   refreshCurrentUser,
   resendVerificationEmail,
@@ -35,7 +39,14 @@ import {
   signOutUser,
   syncUserProfileToFirestore,
 } from './firebase';
-import type { DocumentItem, NavTab, QuizItem, ToastMessage, User } from './types';
+import type {
+  DocumentItem,
+  NavTab,
+  QuizItem,
+  ToastMessage,
+  UsageSummary,
+  User,
+} from './types';
 import { deletePdfFile } from './utils/pdfStorage';
 
 const NAV_ITEMS: Array<{
@@ -67,11 +78,14 @@ export default function App() {
   const [deletingDocId, setDeletingDocId] = useState<string | null>(null);
 
   const [activeChatSessionId, setActiveChatSessionId] = useState<string | null>(null);
+  const [searchAllDocs, setSearchAllDocs] = useState(false);
+  const [summaryModalOpen, setSummaryModalOpen] = useState(false);
   const [activeCitation, setActiveCitation] = useState<ActiveCitationState | null>(null);
   const [mobileChatPane, setMobileChatPane] = useState<'chat' | 'source'>('chat');
   const [draftPrompt, setDraftPrompt] = useState<string | null>(null);
 
   const [reviewQuiz, setReviewQuiz] = useState<QuizItem | null>(null);
+  const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const applyThemeClass = useCallback((isDark: boolean) => {
@@ -123,10 +137,27 @@ export default function App() {
         if (prev && list.some((d) => d.id === prev)) return prev;
         return list[0]?.id ?? '';
       });
-    } catch {
-      // Handled gracefully by UI states
+    } catch (err) {
+      addToast({
+        type: 'error',
+        title: 'Could not load documents',
+        description: err instanceof Error ? err.message : 'Please refresh and try again.',
+      });
     } finally {
       setLoadingDocs(false);
+    }
+  }, [addToast]);
+
+  const refreshUsage = useCallback(async (nextUsage?: UsageSummary) => {
+    if (nextUsage) {
+      setUsage(nextUsage);
+      return;
+    }
+    try {
+      const data = await fetchUsage();
+      setUsage(data);
+    } catch {
+      // Non-blocking
     }
   }, []);
 
@@ -176,16 +207,20 @@ export default function App() {
   useEffect(() => {
     if (user) {
       void loadDocuments();
+      void refreshUsage();
     } else {
       setDocuments([]);
+      setUsage(null);
       setSelectedDocumentId('');
       setActiveChatSessionId(null);
+      setSearchAllDocs(false);
+      setSummaryModalOpen(false);
       setActiveCitation(null);
       setReviewQuiz(null);
       setVerificationNotice(null);
       setUploadModalOpen(false);
     }
-  }, [user?.id, loadDocuments]);
+  }, [user?.id, loadDocuments, refreshUsage]);
 
   const handleLogout = async () => {
     try {
@@ -193,6 +228,7 @@ export default function App() {
     } finally {
       setAuthToken(null);
       setUser(null);
+      setUsage(null);
       setActiveTab('chat');
       setActiveCitation(null);
       setMobileMenuOpen(false);
@@ -202,6 +238,7 @@ export default function App() {
   const handleAccountDeleted = () => {
     setAuthToken(null);
     setUser(null);
+    setUsage(null);
     setActiveTab('chat');
     setActiveCitation(null);
     setMobileMenuOpen(false);
@@ -244,13 +281,20 @@ export default function App() {
           addToast({ type: 'success', title: 'Email verified' });
         }
       }
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Unable to refresh verification status.';
+      setVerificationNotice(msg);
+      addToast({ type: 'error', title: 'Verification check failed', description: msg });
     } finally {
       setCheckingVerification(false);
     }
   };
 
   const handleSelectSidebarDocument = (docId: string) => {
-    if (docId !== selectedDocumentId) {
+    const wasMultiDoc = searchAllDocs;
+    setSearchAllDocs(false);
+    if (docId !== selectedDocumentId || wasMultiDoc) {
       setSelectedDocumentId(docId);
       setActiveChatSessionId(null);
       setActiveCitation(null);
@@ -268,6 +312,9 @@ export default function App() {
     try {
       await deleteDocument(doc.id);
       void deletePdfFile(doc.id);
+      void deleteDocumentChatFromFirestore(doc.id).catch(() => undefined);
+      void deleteDocumentSummaryFromFirestore(doc.id).catch(() => undefined);
+      void deleteDocumentFlashcardsFromFirestore(doc.id).catch(() => undefined);
       setConfirmDeleteDocId(null);
       if (selectedDocumentId === doc.id) {
         setActiveChatSessionId(null);
@@ -290,8 +337,17 @@ export default function App() {
     }
   };
 
-  const handleDocumentUploaded = async (createdDoc: DocumentItem) => {
+  const handleDocumentUploaded = async (
+    createdDoc: DocumentItem,
+    nextUsage?: UsageSummary
+  ) => {
     await loadDocuments();
+    if (nextUsage) {
+      setUsage(nextUsage);
+    } else {
+      void refreshUsage();
+    }
+    setSearchAllDocs(false);
     setSelectedDocumentId(createdDoc.id);
     setActiveChatSessionId(null);
     setActiveCitation(null);
@@ -300,7 +356,12 @@ export default function App() {
   };
 
   const handleOpenChatSession = (sessionId: string, docId: string) => {
-    setSelectedDocumentId(docId);
+    if (docId === 'all_documents') {
+      setSearchAllDocs(true);
+    } else {
+      setSearchAllDocs(false);
+      setSelectedDocumentId(docId);
+    }
     setActiveChatSessionId(sessionId);
     setActiveCitation(null);
     setMobileChatPane('chat');
@@ -671,11 +732,21 @@ export default function App() {
                   documents={documents}
                   loadingDocuments={loadingDocs}
                   selectedDocumentId={selectedDocumentId}
+                  searchAll={searchAllDocs}
                   activeSessionId={activeChatSessionId}
                   activeCitation={activeCitation}
                   draftPrompt={draftPrompt}
+                  usage={usage}
+                  onUsageUpdated={(nextUsage) => void refreshUsage(nextUsage)}
                   onConsumeDraftPrompt={() => setDraftPrompt(null)}
                   onSelectDocument={setSelectedDocumentId}
+                  onToggleSearchAll={(next) => {
+                    setSearchAllDocs(next);
+                    setActiveChatSessionId(null);
+                    setActiveCitation(null);
+                    setMobileChatPane('chat');
+                  }}
+                  onOpenSummary={() => setSummaryModalOpen(true)}
                   onSelectSession={setActiveChatSessionId}
                   onOpenCitation={handleOpenCitation}
                   onOpenUploadModal={() => setUploadModalOpen(true)}
@@ -688,9 +759,17 @@ export default function App() {
                 <div className="h-full lg:hidden">
                   <SourcePanel
                     citation={activeCitation}
-                    documentId={selectedDocumentId}
+                    documentId={activeCitation?.documentId || selectedDocumentId}
                     documentTitle={
-                      documents.find((d) => d.id === selectedDocumentId)?.title
+                      activeCitation?.documentTitle ||
+                      documents.find(
+                        (d) => d.id === (activeCitation?.documentId || selectedDocumentId)
+                      )?.title
+                    }
+                    documentFileType={
+                      documents.find(
+                        (d) => d.id === (activeCitation?.documentId || selectedDocumentId)
+                      )?.file_type
                     }
                     variant="mobile"
                     onSelectPage={(page) =>
@@ -743,10 +822,13 @@ export default function App() {
             <SettingsView
               user={user}
               darkMode={darkMode}
+              usage={usage}
+              documents={documents}
               onToggleDarkMode={handleToggleDarkMode}
               onUserUpdated={setUser}
               onLogout={handleLogout}
               onAccountDeleted={handleAccountDeleted}
+              onOpenUploadModal={() => setUploadModalOpen(true)}
               onNotify={addToast}
             />
           )}
@@ -758,9 +840,17 @@ export default function App() {
         <aside className="hidden lg:block w-96 xl:w-[440px] shrink-0 h-full border-l border-slate-200 dark:border-slate-800">
           <SourcePanel
             citation={activeCitation}
-            documentId={selectedDocumentId}
+            documentId={activeCitation?.documentId || selectedDocumentId}
             documentTitle={
-              documents.find((d) => d.id === selectedDocumentId)?.title
+              activeCitation?.documentTitle ||
+              documents.find(
+                (d) => d.id === (activeCitation?.documentId || selectedDocumentId)
+              )?.title
+            }
+            documentFileType={
+              documents.find(
+                (d) => d.id === (activeCitation?.documentId || selectedDocumentId)
+              )?.file_type
             }
             variant="desktop"
             onSelectPage={(page) =>
@@ -776,11 +866,23 @@ export default function App() {
 
       {uploadModalOpen && (
         <UploadModal
+          usage={usage}
           onClose={() => setUploadModalOpen(false)}
           onUploaded={handleDocumentUploaded}
           onNotify={addToast}
         />
       )}
+
+      {summaryModalOpen && (() => {
+        const selectedDocObj = documents.find((d) => d.id === selectedDocumentId);
+        return selectedDocObj ? (
+          <SummaryModal
+            document={selectedDocObj}
+            onClose={() => setSummaryModalOpen(false)}
+            onNotify={addToast}
+          />
+        ) : null;
+      })()}
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />
     </div>

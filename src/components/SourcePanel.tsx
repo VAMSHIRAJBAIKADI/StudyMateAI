@@ -81,6 +81,7 @@ function PdfPageCanvas({
 
   const [isVisible, setIsVisible] = useState(isTargetPage);
   const [rendered, setRendered] = useState(false);
+  const [isScannedPage, setIsScannedPage] = useState(false);
 
   const textDivsRef = useRef<HTMLElement[]>([]);
   const textItemsRef = useRef<string[]>([]);
@@ -188,6 +189,7 @@ function PdfPageCanvas({
 
         textDivsRef.current = textLayerInstance.textDivs;
         textItemsRef.current = textLayerInstance.textContentItemsStr;
+        setIsScannedPage(textLayerInstance.textDivs.length === 0);
         setRendered(true);
       } catch (err) {
         if (
@@ -263,6 +265,18 @@ function PdfPageCanvas({
       {!rendered && (
         <div className="absolute inset-0 flex items-center justify-center bg-white/80 text-xs text-slate-400 tabular-nums">
           Loading page {pageNumber}...
+        </div>
+      )}
+      {rendered && isScannedPage && excerpts.length > 0 && (
+        <div className="absolute bottom-8 left-3 right-3 z-20 max-h-36 overflow-y-auto rounded-lg border border-yellow-400/80 bg-white/95 p-2.5 shadow-md">
+          <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-amber-800">
+            OCR Source Match
+          </div>
+          <p className="text-[11px] leading-relaxed text-slate-950">
+            <mark className="rounded bg-yellow-300/90 px-1 py-0.5 text-slate-950">
+              {excerpts[0]}
+            </mark>
+          </p>
         </div>
       )}
       <div className="pointer-events-none absolute bottom-2 right-2 z-10 rounded bg-slate-900/70 px-2 py-0.5 font-mono text-[10px] font-medium text-white tabular-nums">

@@ -1,12 +1,19 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, ExternalLink, Trash2 } from 'lucide-react';
+import { AlertCircle, Download, ExternalLink, Trash2 } from 'lucide-react';
 import {
   deleteChatSession,
   deleteDocument,
   deleteQuiz,
   fetchHistoryOverview,
 } from '../api';
+import {
+  deleteDocumentChatFromFirestore,
+  deleteDocumentFlashcardsFromFirestore,
+  deleteDocumentSummaryFromFirestore,
+  deleteQuizResultFromFirestore,
+} from '../firebase';
 import type { HistoryOverview, QuizItem } from '../types';
+import { exportQuizResultToPdf } from '../utils/pdfExport';
 import { deletePdfFile } from '../utils/pdfStorage';
 
 interface HistoryViewProps {
@@ -80,9 +87,15 @@ export function HistoryView({
       if (kind === 'document') {
         await deleteDocument(id);
         void deletePdfFile(id);
+        void deleteDocumentChatFromFirestore(id).catch(() => undefined);
+        void deleteDocumentSummaryFromFirestore(id).catch(() => undefined);
+        void deleteDocumentFlashcardsFromFirestore(id).catch(() => undefined);
       }
       if (kind === 'chat') await deleteChatSession(id);
-      if (kind === 'quiz') await deleteQuiz(id);
+      if (kind === 'quiz') {
+        await deleteQuiz(id);
+        void deleteQuizResultFromFirestore(id).catch(() => undefined);
+      }
       setConfirmKey(null);
       await loadOverview();
       await onDataChanged();
@@ -122,8 +135,24 @@ export function HistoryView({
   if (!overview) {
     return (
       <div className="p-4 sm:p-8 max-w-5xl mx-auto">
-        <div className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-5 text-sm text-red-800 dark:text-red-200">
-          {error || 'Unable to load history.'}
+        <div
+          role="alert"
+          className="rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 p-5 flex flex-wrap items-center justify-between gap-3 text-sm text-red-800 dark:text-red-200"
+        >
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0" />
+            <span>{error || 'Unable to load history.'}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              void loadOverview();
+            }}
+            className="rounded-lg border border-red-300 dark:border-red-800 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-medium text-red-800 dark:text-red-200 hover:bg-red-100/60 dark:hover:bg-red-950/60 cursor-pointer"
+          >
+            Retry
+          </button>
         </div>
       </div>
     );
@@ -376,6 +405,14 @@ export function HistoryView({
                         {quiz.document_title}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums capitalize">
+                        {quiz.quiz_mode === 'weak_areas' && (
+                          <>
+                            <span className="font-medium text-indigo-600 dark:text-indigo-400">
+                              Weak Areas
+                            </span>
+                            <span aria-hidden="true">·</span>
+                          </>
+                        )}
                         <span>{quiz.difficulty}</span>
                         <span aria-hidden="true">·</span>
                         <span>{quiz.question_count} questions</span>
@@ -391,6 +428,19 @@ export function HistoryView({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          exportQuizResultToPdf(quiz);
+                          onNotify({ type: 'success', title: 'Exported quiz results to PDF' });
+                        }}
+                        aria-label={`Export ${quiz.document_title} quiz results to PDF`}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Download className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+                        <span>PDF</span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => onReviewQuiz(quiz)}

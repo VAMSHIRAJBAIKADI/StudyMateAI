@@ -13,6 +13,8 @@ export interface VectorRecordInput {
 export interface RetrievedChunk {
   id: string;
   documentId: string;
+  documentTitle?: string;
+  filename?: string;
   pageNumber: number;
   chunkIndex: number;
   content: string;
@@ -350,21 +352,17 @@ export function computeBm25Scores(queryText: string, documents: string[]): numbe
   return scores;
 }
 
-export async function queryHybridTopChunks(
-  userId: string,
-  documentId: string,
+interface ChunkWithDocRow extends ChunkRow {
+  document_title?: string;
+  filename?: string;
+}
+
+function rankHybridCandidates(
+  rows: ChunkWithDocRow[],
   queryText: string,
   queryEmbedding: number[],
-  topK = 10
-): Promise<RetrievedChunk[]> {
-  const rows = db
-    .prepare(
-      `SELECT id, user_id, document_id, page_number, chunk_index, content, embedding
-       FROM document_chunks
-       WHERE user_id = ? AND document_id = ?`
-    )
-    .all(userId, documentId) as ChunkRow[];
-
+  topK: number
+): RetrievedChunk[] {
   if (rows.length === 0) return [];
 
   const vectorScores = rows.map((row) => {
@@ -420,6 +418,8 @@ export async function queryHybridTopChunks(
     return {
       id: row.id,
       documentId: row.document_id,
+      documentTitle: row.document_title,
+      filename: row.filename,
       pageNumber: row.page_number,
       chunkIndex: row.chunk_index,
       content: row.content,
@@ -429,6 +429,45 @@ export async function queryHybridTopChunks(
 
   combined.sort((a, b) => b.score - a.score);
   return combined.slice(0, topK);
+}
+
+export async function queryHybridTopChunks(
+  userId: string,
+  documentId: string,
+  queryText: string,
+  queryEmbedding: number[],
+  topK = 10
+): Promise<RetrievedChunk[]> {
+  const rows = db
+    .prepare(
+      `SELECT dc.id, dc.user_id, dc.document_id, dc.page_number, dc.chunk_index, dc.content, dc.embedding,
+              d.title AS document_title, d.filename AS filename
+       FROM document_chunks dc
+       JOIN documents d ON d.id = dc.document_id
+       WHERE dc.user_id = ? AND dc.document_id = ?`
+    )
+    .all(userId, documentId) as ChunkWithDocRow[];
+
+  return rankHybridCandidates(rows, queryText, queryEmbedding, topK);
+}
+
+export async function queryHybridTopChunksAcrossAllDocuments(
+  userId: string,
+  queryText: string,
+  queryEmbedding: number[],
+  topK = 10
+): Promise<RetrievedChunk[]> {
+  const rows = db
+    .prepare(
+      `SELECT dc.id, dc.user_id, dc.document_id, dc.page_number, dc.chunk_index, dc.content, dc.embedding,
+              d.title AS document_title, d.filename AS filename
+       FROM document_chunks dc
+       JOIN documents d ON d.id = dc.document_id
+       WHERE dc.user_id = ?`
+    )
+    .all(userId) as ChunkWithDocRow[];
+
+  return rankHybridCandidates(rows, queryText, queryEmbedding, topK);
 }
 
 export async function queryTopChunks(

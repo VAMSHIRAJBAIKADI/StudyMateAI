@@ -15,6 +15,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -29,7 +30,16 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
-import type { ChatMessage, SourceCitation } from './types';
+import type {
+  ChatMessage,
+  DocumentSummaryItem,
+  EvaluationItemResult,
+  EvaluationRun,
+  FlashcardItem,
+  FlashcardRating,
+  QuizItem,
+  SourceCitation,
+} from './types';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -356,13 +366,23 @@ function isValidFirestoreId(value: string | null | undefined): value is string {
 
 function clampFirestoreSources(sources: SourceCitation[] | undefined): SourceCitation[] {
   if (!Array.isArray(sources)) return [];
-  return sources
-    .slice(0, 10)
-    .map((src) => ({
+  return sources.slice(0, 10).map((src) => {
+    const clean: SourceCitation = {
       pageNumber: Math.max(1, Math.floor(Number(src.pageNumber) || 1)),
       score: Number.isFinite(Number(src.score)) ? Number(src.score) : 0,
       excerpt: String(src.excerpt ?? '').trim().slice(0, 500),
-    }));
+    };
+    if (isValidFirestoreId(src.documentId)) {
+      clean.documentId = src.documentId;
+    }
+    if (typeof src.documentTitle === 'string' && src.documentTitle.trim().length > 0) {
+      clean.documentTitle = src.documentTitle.trim().slice(0, 200);
+    }
+    if (typeof src.filename === 'string' && src.filename.trim().length > 0) {
+      clean.filename = src.filename.trim().slice(0, 200);
+    }
+    return clean;
+  });
 }
 
 export async function saveDocumentChatTurnToFirestore(params: {
@@ -558,5 +578,519 @@ export async function deleteDocumentChatFromFirestore(documentId: string): Promi
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, chatPath);
+  }
+}
+
+function timestampToIso(ts: unknown): string {
+  if (ts && typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: () => number }).toMillis === 'function') {
+    return new Date(Number((ts as { toMillis: () => number }).toMillis())).toISOString();
+  }
+  return new Date().toISOString();
+}
+
+export async function saveDocumentSummaryToFirestore(summary: DocumentSummaryItem): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid) || !isValidFirestoreId(summary.documentId)) {
+    return;
+  }
+
+  const safeTitle = (summary.documentTitle || 'Study Document').trim().slice(0, 200) || 'Study Document';
+  const safeSummary = summary.summary.trim().slice(0, 15000);
+  const safeKeyPoints = (summary.keyPoints ?? [])
+    .map((pt) => pt.trim().slice(0, 1000))
+    .filter((pt) => pt.length > 0)
+    .slice(0, 30);
+
+  if (!safeSummary || safeKeyPoints.length === 0) return;
+
+  const path = `users/${uid}/summaries/${summary.documentId}`;
+  const ref = doc(db, 'users', uid, 'summaries', summary.documentId);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        documentTitle: safeTitle,
+        summary: safeSummary,
+        keyPoints: safeKeyPoints,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        userId: uid,
+        documentId: summary.documentId,
+        documentTitle: safeTitle,
+        summary: safeSummary,
+        keyPoints: safeKeyPoints,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loadDocumentSummaryFromFirestore(
+  documentId: string
+): Promise<DocumentSummaryItem | null> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid) || !isValidFirestoreId(documentId)) {
+    return null;
+  }
+
+  const path = `users/${uid}/summaries/${documentId}`;
+  const ref = doc(db, 'users', uid, 'summaries', documentId);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      documentId: String(data.documentId || documentId),
+      documentTitle: String(data.documentTitle || 'Study Document'),
+      summary: String(data.summary || ''),
+      keyPoints: Array.isArray(data.keyPoints)
+        ? data.keyPoints.map((p: unknown) => String(p)).filter(Boolean)
+        : [],
+      createdAt: timestampToIso(data.createdAt),
+      updatedAt: timestampToIso(data.updatedAt),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function deleteDocumentSummaryFromFirestore(documentId: string): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid) || !isValidFirestoreId(documentId)) {
+    return;
+  }
+
+  const path = `users/${uid}/summaries/${documentId}`;
+  const ref = doc(db, 'users', uid, 'summaries', documentId);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    await deleteDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+function buildFlashcardPayload(uid: string, card: FlashcardItem) {
+  const safeTitle = (card.documentTitle || 'Study Document').trim().slice(0, 200) || 'Study Document';
+  const safeFront = card.front.trim().slice(0, 2000);
+  const safeBack = card.back.trim().slice(0, 5000);
+  const sourcePage =
+    typeof card.sourcePage === 'number' && Number.isInteger(card.sourcePage) && card.sourcePage >= 0
+      ? Math.min(10000, card.sourcePage)
+      : 0;
+  const sourceType: 'generated' | 'custom' | 'quiz' =
+    card.sourceType === 'generated' || card.sourceType === 'quiz' ? card.sourceType : 'custom';
+  const status: 'learning' | 'mastered' = card.status === 'mastered' ? 'mastered' : 'learning';
+  const lastRating: FlashcardRating =
+    card.lastRating === 'again' || card.lastRating === 'good' || card.lastRating === 'easy'
+      ? card.lastRating
+      : 'none';
+  const easeFactor =
+    typeof card.easeFactor === 'number' && Number.isFinite(card.easeFactor)
+      ? Math.min(5, Math.max(1, Number(card.easeFactor.toFixed(2))))
+      : 2.5;
+  const intervalDays =
+    typeof card.intervalDays === 'number' && Number.isFinite(card.intervalDays)
+      ? Math.min(3650, Math.max(0, Number(card.intervalDays.toFixed(2))))
+      : 0;
+  const repetitions =
+    typeof card.repetitions === 'number' && Number.isInteger(card.repetitions)
+      ? Math.min(1000, Math.max(0, card.repetitions))
+      : 0;
+  const nextReviewAt = (card.nextReviewAt || new Date().toISOString()).slice(0, 64);
+
+  return {
+    id: card.id,
+    userId: uid,
+    documentId: card.documentId,
+    documentTitle: safeTitle,
+    front: safeFront,
+    back: safeBack,
+    sourcePage,
+    sourceType,
+    status,
+    lastRating,
+    easeFactor,
+    intervalDays,
+    repetitions,
+    nextReviewAt,
+  };
+}
+
+export async function saveFlashcardsBatchToFirestore(cards: FlashcardItem[]): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid) || cards.length === 0) return;
+
+  const validCards = cards.filter(
+    (c) =>
+      isValidFirestoreId(c.id) &&
+      isValidFirestoreId(c.documentId) &&
+      c.front.trim().length > 0 &&
+      c.back.trim().length > 0
+  );
+  if (validCards.length === 0) return;
+
+  const basePath = `users/${uid}/flashcards`;
+  try {
+    const batch = writeBatch(db);
+    for (const card of validCards.slice(0, 200)) {
+      const ref = doc(db, 'users', uid, 'flashcards', card.id);
+      const payload = buildFlashcardPayload(uid, card);
+      batch.set(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, basePath);
+  }
+}
+
+export async function updateFlashcardReviewInFirestore(card: FlashcardItem): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid) || !isValidFirestoreId(card.id) || !isValidFirestoreId(card.documentId)) {
+    return;
+  }
+
+  const path = `users/${uid}/flashcards/${card.id}`;
+  const ref = doc(db, 'users', uid, 'flashcards', card.id);
+  const payload = buildFlashcardPayload(uid, card);
+  if (!payload.front || !payload.back) return;
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        status: payload.status,
+        lastRating: payload.lastRating,
+        easeFactor: payload.easeFactor,
+        intervalDays: payload.intervalDays,
+        repetitions: payload.repetitions,
+        nextReviewAt: payload.nextReviewAt,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loadDocumentFlashcardsFromFirestore(
+  documentId: string
+): Promise<FlashcardItem[]> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid) || !isValidFirestoreId(documentId)) {
+    return [];
+  }
+
+  const path = `users/${uid}/flashcards`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'flashcards'),
+      where('userId', '==', uid),
+      where('documentId', '==', documentId),
+      limit(200)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((docSnap) => {
+      const data = docSnap.data();
+      const sourcePageNum = Number(data.sourcePage);
+      return {
+        id: String(data.id || docSnap.id),
+        documentId: String(data.documentId || documentId),
+        documentTitle: typeof data.documentTitle === 'string' ? data.documentTitle : undefined,
+        front: String(data.front || ''),
+        back: String(data.back || ''),
+        sourcePage: Number.isInteger(sourcePageNum) && sourcePageNum > 0 ? sourcePageNum : undefined,
+        sourceType:
+          data.sourceType === 'generated' || data.sourceType === 'quiz' ? data.sourceType : 'custom',
+        status: data.status === 'mastered' ? 'mastered' : 'learning',
+        lastRating:
+          data.lastRating === 'again' || data.lastRating === 'good' || data.lastRating === 'easy'
+            ? data.lastRating
+            : 'none',
+        easeFactor: typeof data.easeFactor === 'number' ? data.easeFactor : 2.5,
+        intervalDays: typeof data.intervalDays === 'number' ? data.intervalDays : 0,
+        repetitions: typeof data.repetitions === 'number' ? data.repetitions : 0,
+        nextReviewAt: typeof data.nextReviewAt === 'string' ? data.nextReviewAt : undefined,
+        createdAt: timestampToIso(data.createdAt),
+      } satisfies FlashcardItem;
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function deleteFlashcardFromFirestore(cardId: string): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid) || !isValidFirestoreId(cardId)) return;
+
+  const path = `users/${uid}/flashcards/${cardId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'flashcards', cardId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteDocumentFlashcardsFromFirestore(documentId: string): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid) || !isValidFirestoreId(documentId)) return;
+
+  const path = `users/${uid}/flashcards`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'flashcards'),
+      where('userId', '==', uid),
+      where('documentId', '==', documentId),
+      limit(400)
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) return;
+    const batch = writeBatch(db);
+    for (const d of snap.docs) {
+      batch.delete(d.ref);
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveQuizResultToFirestore(
+  quiz: QuizItem,
+  weakTopics: string[] = []
+): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (
+    !uid ||
+    !isValidFirestoreId(uid) ||
+    !isValidFirestoreId(quiz.id) ||
+    !isValidFirestoreId(quiz.document_id) ||
+    quiz.score === null
+  ) {
+    return;
+  }
+
+  const safeQuestions = quiz.questions.slice(0, 20).map((q) => {
+    const opts = (Array.isArray(q.options) ? q.options : [])
+      .map((o) => String(o).slice(0, 500))
+      .slice(0, 4);
+    while (opts.length < 4) {
+      opts.push('');
+    }
+    return {
+      question: (q.question || 'Question').trim().slice(0, 1000) || 'Question',
+      options: opts,
+      correctAnswer: String(q.correctAnswer ?? opts[0] ?? '').slice(0, 500),
+      explanation: String(q.explanation ?? '').slice(0, 2000),
+      sourcePage:
+        typeof q.sourcePage === 'number' && Number.isInteger(q.sourcePage) && q.sourcePage >= 0
+          ? q.sourcePage
+          : 0,
+    };
+  });
+
+  if (safeQuestions.length === 0) return;
+
+  const safeAnswers = safeQuestions.map((_, idx) =>
+    String(quiz.answers?.[idx] ?? '').slice(0, 500)
+  );
+  const safeWeakTopics = weakTopics
+    .map((t) => t.trim().slice(0, 500))
+    .filter((t) => t.length > 0)
+    .slice(0, 20);
+  const questionCount = safeQuestions.length;
+  const score = Math.min(questionCount, Math.max(0, Math.floor(quiz.score)));
+  const completedAt = (quiz.completed_at || new Date().toISOString()).slice(0, 64);
+  const safeTitle = (quiz.document_title || 'Study Document').trim().slice(0, 200) || 'Study Document';
+  const mode = quiz.quiz_mode === 'weak_areas' ? 'weak_areas' : 'standard';
+
+  const path = `users/${uid}/quizzes/${quiz.id}`;
+  const ref = doc(db, 'users', uid, 'quizzes', quiz.id);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        score,
+        answers: safeAnswers,
+        weakTopics: safeWeakTopics,
+        completedAt,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        id: quiz.id,
+        userId: uid,
+        documentId: quiz.document_id,
+        documentTitle: safeTitle,
+        difficulty: quiz.difficulty,
+        mode,
+        questionCount,
+        score,
+        questions: safeQuestions,
+        answers: safeAnswers,
+        weakTopics: safeWeakTopics,
+        completedAt,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteQuizResultFromFirestore(quizId: string): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid) || !isValidFirestoreId(quizId)) return;
+
+  const path = `users/${uid}/quizzes/${quizId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'quizzes', quizId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function saveEvaluationRunToFirestore(run: EvaluationRun): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (
+    !uid ||
+    !isValidFirestoreId(uid) ||
+    !isValidFirestoreId(run.id) ||
+    !isValidFirestoreId(run.documentId)
+  ) {
+    return;
+  }
+
+  const safeResults = run.results.slice(0, 20).map((item, idx) => {
+    const verdict =
+      item.verdict === 'correct' || item.verdict === 'partly_correct'
+        ? item.verdict
+        : 'wrong';
+    const score = verdict === 'correct' ? 1 : verdict === 'partly_correct' ? 0.5 : 0;
+    return {
+      index: Math.min(20, Math.max(1, Math.floor(Number(item.index) || idx + 1))),
+      question: (item.question || 'Question').trim().slice(0, 1000) || 'Question',
+      expectedAnswer: (item.expectedAnswer || 'Expected').trim().slice(0, 2000) || 'Expected',
+      generatedAnswer: String(item.generatedAnswer ?? '').slice(0, 4000),
+      verdict,
+      score,
+      reason: String(item.reason ?? '').slice(0, 1000),
+      sources: clampFirestoreSources(item.sources).slice(0, 6),
+    };
+  });
+
+  if (safeResults.length === 0) return;
+
+  const totalQuestions = safeResults.length;
+  const correctCount = Math.min(totalQuestions, Math.max(0, Math.floor(run.correctCount)));
+  const partlyCorrectCount = Math.min(
+    totalQuestions,
+    Math.max(0, Math.floor(run.partlyCorrectCount))
+  );
+  const wrongCount = Math.min(totalQuestions, Math.max(0, Math.floor(run.wrongCount)));
+  const accuracyPercent = Math.min(100, Math.max(0, Math.round(run.accuracyPercent)));
+  const safeTitle =
+    (run.documentTitle || 'Study Document').trim().slice(0, 200) || 'Study Document';
+  const safeLabel = (run.label || 'Run').trim().slice(0, 100) || 'Run';
+
+  const path = `users/${uid}/evaluations/${run.id}`;
+  const ref = doc(db, 'users', uid, 'evaluations', run.id);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) return;
+    await setDoc(ref, {
+      id: run.id,
+      userId: uid,
+      documentId: run.documentId,
+      documentTitle: safeTitle,
+      label: safeLabel,
+      totalQuestions,
+      correctCount,
+      partlyCorrectCount,
+      wrongCount,
+      accuracyPercent,
+      results: safeResults,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function loadEvaluationsFromFirestore(
+  documentId?: string
+): Promise<EvaluationRun[]> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid)) return [];
+  if (documentId && !isValidFirestoreId(documentId)) return [];
+
+  const path = `users/${uid}/evaluations`;
+  try {
+    const q = documentId
+      ? query(
+          collection(db, 'users', uid, 'evaluations'),
+          where('userId', '==', uid),
+          where('documentId', '==', documentId),
+          limit(50)
+        )
+      : query(
+          collection(db, 'users', uid, 'evaluations'),
+          where('userId', '==', uid),
+          limit(50)
+        );
+    const snap = await getDocs(q);
+    const runs = snap.docs.map((docSnap) => {
+      const data = docSnap.data();
+      const rawResults = Array.isArray(data.results)
+        ? (data.results as EvaluationItemResult[])
+        : [];
+      return {
+        id: String(data.id || docSnap.id),
+        documentId: String(data.documentId || ''),
+        documentTitle: String(data.documentTitle || 'Study Document'),
+        label: String(data.label || 'Run'),
+        totalQuestions: Number(data.totalQuestions) || rawResults.length,
+        correctCount: Number(data.correctCount) || 0,
+        partlyCorrectCount: Number(data.partlyCorrectCount) || 0,
+        wrongCount: Number(data.wrongCount) || 0,
+        accuracyPercent: Number(data.accuracyPercent) || 0,
+        results: rawResults,
+        createdAt: timestampToIso(data.createdAt),
+      } satisfies EvaluationRun;
+    });
+    runs.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+    return runs;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function deleteEvaluationRunFromFirestore(runId: string): Promise<void> {
+  const uid = auth.currentUser?.uid;
+  if (!uid || !isValidFirestoreId(uid) || !isValidFirestoreId(runId)) return;
+
+  const path = `users/${uid}/evaluations/${runId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'evaluations', runId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

@@ -38,12 +38,16 @@ export interface SourceCitation {
   pageNumber: number;
   score: number;
   excerpt: string;
+  documentId?: string;
+  documentTitle?: string;
+  filename?: string;
 }
 
 export interface ChatSessionSummary {
   id: string;
   document_id: string;
   document_title: string;
+  search_all?: number;
   title: string;
   message_count: number;
   created_at: string;
@@ -74,6 +78,7 @@ export interface QuizItem {
   document_id: string;
   document_title: string;
   difficulty: QuizDifficulty;
+  quiz_mode?: 'standard' | 'weak_areas';
   question_count: number;
   questions: QuizQuestion[];
   answers: string[] | null;
@@ -106,13 +111,63 @@ export interface HistoryOverview {
   quizzes: QuizItem[];
 }
 
+export interface DocumentSummaryItem {
+  documentId: string;
+  documentTitle: string;
+  summary: string;
+  keyPoints: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type FlashcardRating = 'none' | 'again' | 'good' | 'easy';
+
 export interface FlashcardItem {
   id: string;
   documentId: string;
+  documentTitle?: string;
   front: string;
   back: string;
   sourcePage?: number;
+  sourceType?: 'generated' | 'custom' | 'quiz';
   status: 'learning' | 'mastered';
+  lastRating?: FlashcardRating;
+  easeFactor?: number;
+  intervalDays?: number;
+  repetitions?: number;
+  nextReviewAt?: string;
+  createdAt: string;
+}
+
+export type EvaluationVerdict = 'correct' | 'partly_correct' | 'wrong';
+
+export interface EvaluationItemInput {
+  question: string;
+  expectedAnswer: string;
+}
+
+export interface EvaluationItemResult {
+  index: number;
+  question: string;
+  expectedAnswer: string;
+  generatedAnswer: string;
+  verdict: EvaluationVerdict;
+  score: 1 | 0.5 | 0;
+  reason: string;
+  sources: SourceCitation[];
+}
+
+export interface EvaluationRun {
+  id: string;
+  documentId: string;
+  documentTitle: string;
+  label: string;
+  totalQuestions: number;
+  correctCount: number;
+  partlyCorrectCount: number;
+  wrongCount: number;
+  accuracyPercent: number;
+  results: EvaluationItemResult[];
   createdAt: string;
 }
 

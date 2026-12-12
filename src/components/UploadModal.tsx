@@ -7,9 +7,13 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react';
-import { uploadPdfDocument } from '../api';
+import * as pdfjsLib from 'pdfjs-dist';
+import workerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { ocrPdfPage, uploadPdfDocument, type OcrPagePayload } from '../api';
 import type { DocumentItem, UsageSummary } from '../types';
 import { savePdfFile } from '../utils/pdfStorage';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
 
 interface UploadModalProps {
   usage?: UsageSummary | null;
@@ -45,6 +49,106 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function detectAndOcrScannedPdf(
+  file: File,
+  onProgress: (status: string, progressPct: number) => void
+): Promise<OcrPagePayload[] | undefined> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const loadingTask = pdfjsLib.getDocument({ data: bytes });
+  let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
+
+  try {
+    pdfDoc = await loadingTask.promise;
+    const totalPages = pdfDoc.numPages;
+    if (totalPages === 0) return undefined;
+
+    let extractedChars = 0;
+    const checkPages = Math.min(totalPages, 12);
+    for (let p = 1; p <= checkPages; p++) {
+      const page = await pdfDoc.getPage(p);
+      try {
+        const textContent = await page.getTextContent();
+        for (const item of textContent.items) {
+          if ('str' in item && typeof item.str === 'string') {
+            extractedChars += item.str.trim().length;
+          }
+        }
+      } finally {
+        page.cleanup();
+      }
+      if (extractedChars >= 25) {
+        return undefined; // Normal text-based PDF
+      }
+    }
+
+    // Scanned PDF detected (no extractable embedded text): OCR page by page using Gemini Vision
+    const scanLimit = Math.min(totalPages, 40);
+    const ocrPages: OcrPagePayload[] = [];
+    let failedPages = 0;
+    let lastOcrError: string | null = null;
+
+    for (let pageNum = 1; pageNum <= scanLimit; pageNum++) {
+      const pct = Math.min(68, Math.max(8, Math.round(8 + (pageNum / scanLimit) * 58)));
+      onProgress(`Scanning pages (${pageNum} of ${scanLimit})...`, pct);
+
+      const page = await pdfDoc.getPage(pageNum);
+      try {
+        const baseViewport = page.getViewport({ scale: 1 });
+        const targetWidth = Math.min(1600, Math.max(1000, Math.floor(baseViewport.width * 1.6)));
+        const renderScale = targetWidth / Math.max(1, baseViewport.width);
+        const viewport = page.getViewport({ scale: renderScale });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.floor(viewport.width));
+        canvas.height = Math.max(1, Math.floor(viewport.height));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          throw new Error('Could not initialize canvas for scanned PDF OCR.');
+        }
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        await page.render({ canvas, canvasContext: ctx, viewport }).promise;
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+        canvas.width = 0;
+        canvas.height = 0;
+
+        try {
+          const ocrResult = await ocrPdfPage({
+            imageBase64: dataUrl,
+            mimeType: 'image/jpeg',
+            pageNumber: pageNum,
+            totalPages: scanLimit,
+          });
+          if (ocrResult.text.trim().length > 0) {
+            ocrPages.push({ pageNumber: pageNum, text: ocrResult.text.trim() });
+          }
+        } catch (err) {
+          failedPages += 1;
+          lastOcrError = err instanceof Error ? err.message : 'OCR request failed.';
+        }
+      } finally {
+        page.cleanup();
+      }
+    }
+
+    if (ocrPages.length === 0) {
+      throw new Error(
+        lastOcrError ||
+          `OCR failed across ${failedPages || scanLimit} scanned page(s). Please verify the PDF is legible and try again.`
+      );
+    }
+
+    return ocrPages;
+  } finally {
+    if (pdfDoc) {
+      await pdfDoc.cleanup().catch(() => undefined);
+    }
+    await loadingTask.destroy().catch(() => undefined);
+  }
 }
 
 export function UploadModal({ usage, onClose, onUploaded, onNotify }: UploadModalProps) {
@@ -90,14 +194,29 @@ export function UploadModal({ usage, onClose, onUploaded, onNotify }: UploadModa
     setUploadStatus(`Preparing "${file.name}"...`);
 
     try {
-      const result = await uploadPdfDocument(file, undefined, (status, pct) => {
-        setUploadStatus(status);
-        if (typeof pct === 'number') {
-          setProgressPct(pct);
-        }
-      });
       const isPdf =
         file.name.toLowerCase().endsWith('.pdf') || file.type === 'application/pdf';
+
+      let ocrPages: OcrPagePayload[] | undefined;
+      if (isPdf) {
+        ocrPages = await detectAndOcrScannedPdf(file, (status, pct) => {
+          setUploadStatus(status);
+          setProgressPct(pct);
+        });
+      }
+
+      const result = await uploadPdfDocument(
+        file,
+        undefined,
+        (status, pct) => {
+          setUploadStatus(status);
+          if (typeof pct === 'number') {
+            const mappedPct = ocrPages ? Math.round(70 + pct * 0.3) : pct;
+            setProgressPct(Math.min(100, mappedPct));
+          }
+        },
+        ocrPages
+      );
       if (isPdf) {
         await savePdfFile(result.document.id, file);
       }

@@ -25,7 +25,11 @@ const assertions: Array<{ name: string; test: () => boolean }> = [
       rules.includes('function isValidUserProfilePublic(') &&
       rules.includes('function isValidUserAccountPrivate(') &&
       rules.includes('function isValidDocumentChat(') &&
-      rules.includes('function isValidChatMessage('),
+      rules.includes('function isValidChatMessage(') &&
+      rules.includes('function isValidDocumentSummary(') &&
+      rules.includes('function isValidUserFlashcard(') &&
+      rules.includes('function isValidUserQuizResult(') &&
+      rules.includes('function isValidEvaluationRun('),
   },
   {
     name: 'Enforces strict key allowlists via hasAll and hasOnly',
@@ -58,6 +62,14 @@ const assertions: Array<{ name: string; test: () => boolean }> = [
   {
     name: 'Enforces resource.data userId binding on list queries',
     test: () => rules.includes('allow list: if isValidId(userId)') && rules.includes('existing().userId == request.auth.uid'),
+  },
+  {
+    name: 'Covers summaries, flashcards, quizzes, and evaluations collections explicitly',
+    test: () =>
+      rules.includes('match /users/{userId}/summaries/{documentId}') &&
+      rules.includes('match /users/{userId}/flashcards/{cardId}') &&
+      rules.includes('match /users/{userId}/quizzes/{quizId}') &&
+      rules.includes('match /users/{userId}/evaluations/{runId}'),
   },
   {
     name: 'Storage rules enforce default deny, auth, uid ownership, 20MB limit, and PDF/DOCX/TXT types',

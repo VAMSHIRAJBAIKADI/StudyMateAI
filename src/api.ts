@@ -4,6 +4,10 @@ import type {
   ChatSessionSummary,
   DocumentItem,
   DocumentPageText,
+  DocumentSummaryItem,
+  EvaluationItemInput,
+  EvaluationItemResult,
+  EvaluationRun,
   HistoryOverview,
   QuizDifficulty,
   QuizItem,
@@ -145,10 +149,29 @@ function inferUploadMimeType(file: File): string {
   return 'application/pdf';
 }
 
+export interface OcrPagePayload {
+  pageNumber: number;
+  text: string;
+}
+
+export async function ocrPdfPage(params: {
+  imageBase64: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  pageNumber: number;
+  totalPages: number;
+}): Promise<OcrPagePayload> {
+  return apiJson<OcrPagePayload>('/api/documents/ocr-page', {
+    method: 'POST',
+    timeoutMs: 60_000,
+    body: JSON.stringify(params),
+  });
+}
+
 export async function uploadPdfDocument(
   file: File,
   title?: string,
-  onProgress?: (status: string, progressPct?: number) => void
+  onProgress?: (status: string, progressPct?: number) => void,
+  ocrPages?: OcrPagePayload[]
 ): Promise<{ document: DocumentItem; usage?: UsageSummary }> {
   onProgress?.(`Initializing upload for "${file.name}"...`, 5);
 
@@ -210,13 +233,16 @@ export async function uploadPdfDocument(
     offset = end;
   }
 
-  onProgress?.(`Extracting text and indexing embeddings for "${file.name}"...`, 92);
+  onProgress?.(`Indexing document pages for "${file.name}"...`, 92);
   const completeData = await apiJson<{ document: DocumentItem; usage?: UsageSummary }>(
     '/api/documents/upload/complete',
     {
       method: 'POST',
-      timeoutMs: 180_000,
-      body: JSON.stringify({ uploadId: initRes.uploadId }),
+      timeoutMs: 300_000,
+      body: JSON.stringify({
+        uploadId: initRes.uploadId,
+        ocrPages: ocrPages && ocrPages.length > 0 ? ocrPages : undefined,
+      }),
     }
   );
 
@@ -251,6 +277,7 @@ export async function deleteChatSession(sessionId: string): Promise<void> {
 
 export async function streamChatQuestion(params: {
   documentId: string;
+  searchAll?: boolean;
   sessionId?: string | null;
   question: string;
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -276,6 +303,7 @@ export async function streamChatQuestion(params: {
     headers,
     body: JSON.stringify({
       documentId: params.documentId,
+      searchAll: Boolean(params.searchAll),
       sessionId: params.sessionId ?? undefined,
       question: params.question.trim(),
       history: (params.history ?? []).slice(-6),
@@ -497,7 +525,322 @@ export async function deleteQuiz(quizId: string): Promise<void> {
   });
 }
 
+// Weak-Area Practice Quiz (SSE Stream)
+export async function generateWeakAreaQuiz(params: {
+  documentId: string;
+  numQuestions: QuizQuestionCount;
+  difficulty: QuizDifficulty;
+  missedQuestions?: Array<{
+    question: string;
+    correctAnswer: string;
+    userAnswer: string;
+    explanation?: string;
+    sourcePage?: number;
+  }>;
+  onStatus?: (status: { state: 'generating' | 'retrying'; message: string }) => void;
+}): Promise<QuizItem> {
+  const { onStatus, ...payload } = params;
+  const headers = await buildHeaders({
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error('Weak-area quiz generation timed out. Please try again.'));
+  }, 120_000);
+
+  let res: Response;
+  try {
+    res = await fetch('/api/quizzes/weak-areas', {
+      method: 'POST',
+      credentials: 'include',
+      signal: controller.signal,
+      headers,
+      body: JSON.stringify({ ...payload, stream: true }),
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Weak-area quiz generation timed out. Please try again.');
+    }
+    throw err;
+  }
+
+  try {
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('text/event-stream')) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof data?.error === 'string'
+            ? data.error
+            : `Weak-area quiz generation failed with status ${res.status}`
+        );
+      }
+      return data.quiz as QuizItem;
+    }
+
+    if (!res.body) {
+      throw new Error('Quiz stream response body was empty.');
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let completedQuiz: QuizItem | null = null;
+
+    const handleBlock = (block: string) => {
+      const lines = block.split('\n');
+      let eventName = 'message';
+      const dataLines: string[] = [];
+
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+
+      if (dataLines.length === 0) return;
+      const parsed = JSON.parse(dataLines.join('\n'));
+
+      if (eventName === 'status') {
+        if (parsed.state === 'retrying') {
+          onStatus?.({
+            state: 'retrying',
+            message: 'Gemini is temporarily busy. Retrying...',
+          });
+        } else {
+          onStatus?.({
+            state: 'generating',
+            message: 'Building weak-areas quiz...',
+          });
+        }
+      } else if (eventName === 'done') {
+        completedQuiz = parsed.quiz as QuizItem;
+      } else if (eventName === 'error') {
+        throw new Error(parsed.error || 'Failed to generate weak-areas quiz.');
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary !== -1) {
+        const block = buffer.slice(0, boundary).trim();
+        buffer = buffer.slice(boundary + 2);
+        if (block) {
+          handleBlock(block);
+        }
+        boundary = buffer.indexOf('\n\n');
+      }
+    }
+
+    if (buffer.trim()) {
+      handleBlock(buffer.trim());
+    }
+
+    if (!completedQuiz) {
+      throw new Error('Quiz generation ended before returning questions. Please retry.');
+    }
+
+    return completedQuiz;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Weak-area quiz generation timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Document Summaries
+export async function fetchDocumentSummary(
+  documentId: string
+): Promise<DocumentSummaryItem | null> {
+  const data = await apiJson<{ summary: DocumentSummaryItem | null }>(
+    `/api/documents/${encodeURIComponent(documentId)}/summary`
+  );
+  return data.summary;
+}
+
+export async function generateDocumentSummaryApi(
+  documentId: string
+): Promise<DocumentSummaryItem> {
+  const data = await apiJson<{ summary: DocumentSummaryItem }>(
+    `/api/documents/${encodeURIComponent(documentId)}/summary`,
+    {
+      method: 'POST',
+      timeoutMs: 60_000,
+    }
+  );
+  return data.summary;
+}
+
+// Flashcard Generation
+export async function generateFlashcardsApi(
+  documentId: string,
+  count = 10
+): Promise<{
+  documentId: string;
+  documentTitle: string;
+  cards: Array<{ front: string; back: string; sourcePage: number }>;
+}> {
+  return apiJson(`/api/flashcards/generate`, {
+    method: 'POST',
+    timeoutMs: 60_000,
+    body: JSON.stringify({ documentId, count }),
+  });
+}
+
 // History
 export async function fetchHistoryOverview(): Promise<HistoryOverview> {
   return apiJson<HistoryOverview>('/api/history/overview');
+}
+
+// RAG Evaluations
+export async function fetchEvaluations(documentId?: string): Promise<EvaluationRun[]> {
+  const qs = documentId ? `?documentId=${encodeURIComponent(documentId)}` : '';
+  const data = await apiJson<{ runs: EvaluationRun[] }>(`/api/evaluations${qs}`);
+  return data.runs;
+}
+
+export async function runEvaluationApi(params: {
+  documentId: string;
+  label?: string;
+  items: EvaluationItemInput[];
+  onStatus?: (status: {
+    step: string;
+    current: number;
+    total: number;
+    message: string;
+  }) => void;
+  onItem?: (item: EvaluationItemResult) => void;
+}): Promise<EvaluationRun> {
+  const headers = await buildHeaders({
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error('Evaluation run timed out. Please try fewer questions or retry.'));
+  }, 300_000);
+
+  let res: Response;
+  try {
+    res = await fetch('/api/evaluations/run', {
+      method: 'POST',
+      credentials: 'include',
+      signal: controller.signal,
+      headers,
+      body: JSON.stringify({
+        documentId: params.documentId,
+        label: params.label?.trim() || undefined,
+        items: params.items,
+      }),
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Evaluation run timed out. Please try again.');
+    }
+    throw err;
+  }
+
+  try {
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('text/event-stream')) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          typeof data?.error === 'string'
+            ? data.error
+            : `Evaluation failed with status ${res.status}`
+        );
+      }
+      return data.run as EvaluationRun;
+    }
+
+    if (!res.body) {
+      throw new Error('Evaluation stream response body was empty.');
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let completedRun: EvaluationRun | null = null;
+
+    const processBlock = (block: string) => {
+      const lines = block.split('\n');
+      let eventName = 'message';
+      const dataLines: string[] = [];
+
+      for (const line of lines) {
+        if (line.startsWith('event:')) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+
+      if (dataLines.length === 0) return;
+      const parsed = JSON.parse(dataLines.join('\n'));
+
+      if (eventName === 'status') {
+        params.onStatus?.(parsed);
+      } else if (eventName === 'item') {
+        params.onItem?.(parsed.item as EvaluationItemResult);
+      } else if (eventName === 'done') {
+        completedRun = parsed.run as EvaluationRun;
+      } else if (eventName === 'error') {
+        throw new Error(parsed.error || 'Evaluation run failed.');
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary !== -1) {
+        const block = buffer.slice(0, boundary).trim();
+        buffer = buffer.slice(boundary + 2);
+        if (block) {
+          processBlock(block);
+        }
+        boundary = buffer.indexOf('\n\n');
+      }
+    }
+
+    if (buffer.trim()) {
+      processBlock(buffer.trim());
+    }
+
+    if (!completedRun) {
+      throw new Error('Evaluation stream ended before saving results. Please retry.');
+    }
+
+    return completedRun;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Evaluation run timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function deleteEvaluationApi(runId: string): Promise<void> {
+  await apiJson(`/api/evaluations/${encodeURIComponent(runId)}`, {
+    method: 'DELETE',
+  });
 }

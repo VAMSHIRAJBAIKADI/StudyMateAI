@@ -64,7 +64,8 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS chat_sessions (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,
-    document_id TEXT NOT NULL,
+    document_id TEXT,
+    search_all INTEGER NOT NULL DEFAULT 0,
     title TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -90,6 +91,7 @@ db.exec(`
     document_id TEXT NOT NULL,
     document_title TEXT NOT NULL,
     difficulty TEXT NOT NULL,
+    quiz_mode TEXT NOT NULL DEFAULT 'standard',
     question_count INTEGER NOT NULL,
     questions_json TEXT NOT NULL,
     answers_json TEXT,
@@ -99,12 +101,83 @@ db.exec(`
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
   );
+
+  CREATE TABLE IF NOT EXISTS document_summaries (
+    document_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    document_title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    key_points_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, document_id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+  );
+
+  CREATE TABLE IF NOT EXISTS evaluation_runs (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    document_title TEXT NOT NULL,
+    label TEXT NOT NULL,
+    total_questions INTEGER NOT NULL,
+    correct_count INTEGER NOT NULL,
+    partly_correct_count INTEGER NOT NULL,
+    wrong_count INTEGER NOT NULL,
+    accuracy_percent INTEGER NOT NULL,
+    results_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_eval_user_created
+    ON evaluation_runs (user_id, created_at DESC);
 `);
 
 // Safe migration for existing databases lacking file_type on documents
 const docColumns = db.prepare(`PRAGMA table_info(documents)`).all() as Array<{ name: string }>;
 if (!docColumns.some((c) => c.name === 'file_type')) {
   db.exec(`ALTER TABLE documents ADD COLUMN file_type TEXT NOT NULL DEFAULT 'pdf'`);
+}
+
+// Safe migration for existing databases lacking quiz_mode on quizzes
+const quizColumns = db.prepare(`PRAGMA table_info(quizzes)`).all() as Array<{ name: string }>;
+if (!quizColumns.some((c) => c.name === 'quiz_mode')) {
+  db.exec(`ALTER TABLE quizzes ADD COLUMN quiz_mode TEXT NOT NULL DEFAULT 'standard'`);
+}
+
+// Safe migration for existing databases where chat_sessions.document_id was NOT NULL
+const chatSessionColumns = db.prepare(`PRAGMA table_info(chat_sessions)`).all() as Array<{
+  name: string;
+  notnull: number;
+}>;
+const hasSearchAll = chatSessionColumns.some((c) => c.name === 'search_all');
+const docIdNotNull = chatSessionColumns.some((c) => c.name === 'document_id' && c.notnull === 1);
+if (!hasSearchAll || docIdNotNull) {
+  db.pragma('foreign_keys = OFF');
+  const migrateChatSessions = db.transaction(() => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS chat_sessions_new (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        document_id TEXT,
+        search_all INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE
+      );
+      INSERT INTO chat_sessions_new (id, user_id, document_id, search_all, title, created_at, updated_at)
+      SELECT id, user_id, document_id, 0, title, created_at, updated_at FROM chat_sessions;
+      DROP TABLE chat_sessions;
+      ALTER TABLE chat_sessions_new RENAME TO chat_sessions;
+    `);
+  });
+  migrateChatSessions();
+  db.pragma('foreign_keys = ON');
 }
 
 export interface UserRow {
@@ -140,7 +213,8 @@ export interface ChunkRow {
 export interface ChatSessionRow {
   id: string;
   user_id: string;
-  document_id: string;
+  document_id: string | null;
+  search_all: number;
   title: string;
   created_at: string;
   updated_at: string;
@@ -162,10 +236,36 @@ export interface QuizRow {
   document_id: string;
   document_title: string;
   difficulty: string;
+  quiz_mode: string;
   question_count: number;
   questions_json: string;
   answers_json: string | null;
   score: number | null;
   completed_at: string | null;
+  created_at: string;
+}
+
+export interface DocumentSummaryRow {
+  document_id: string;
+  user_id: string;
+  document_title: string;
+  summary: string;
+  key_points_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EvaluationRunRow {
+  id: string;
+  user_id: string;
+  document_id: string;
+  document_title: string;
+  label: string;
+  total_questions: number;
+  correct_count: number;
+  partly_correct_count: number;
+  wrong_count: number;
+  accuracy_percent: number;
+  results_json: string;
   created_at: string;
 }

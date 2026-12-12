@@ -36,21 +36,23 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   public render(): ReactNode {
     if (this.state.hasError) {
       return (
-        <div className="min-h-screen bg-slate-50 flex items-center justify-center px-4">
-          <div className="max-w-md w-full bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center px-4">
+          <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4 shadow-sm">
             <div className="flex items-start gap-3">
-              <AlertCircle className="h-5 w-5 text-red-600 mt-0.5 shrink-0" />
+              <AlertCircle className="h-5 w-5 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
               <div>
-                <h1 className="font-display text-lg font-semibold text-slate-900">
+                <h1 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
                   Something went wrong
                 </h1>
-                <p className="mt-1 text-sm text-slate-600 break-words">{this.state.message}</p>
+                <p className="mt-1 text-sm text-slate-600 dark:text-slate-400 break-words">
+                  {this.state.message}
+                </p>
               </div>
             </div>
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-sm font-medium text-white hover:bg-blue-800 transition-colors cursor-pointer"
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 transition-colors cursor-pointer"
             >
               <RefreshCw className="h-4 w-4" />
               <span>Reload application</span>

@@ -16,34 +16,81 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-function isRetryableError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  if (
-    msg.includes('API_KEY_INVALID') ||
-    msg.includes('PERMISSION_DENIED') ||
-    msg.includes('INVALID_ARGUMENT') ||
-    msg.includes('NOT_FOUND')
-  ) {
-    return false;
+const EMBED_RPM_SAFE_BUDGET = 80; // Safe margin below 100 embed requests/min Free Tier quota
+const EMBED_WINDOW_MS = 62_000;
+const recentEmbeddingTimestamps: number[] = [];
+
+function pruneEmbeddingWindow(nowMs = Date.now()): void {
+  const cutoff = nowMs - EMBED_WINDOW_MS;
+  while (recentEmbeddingTimestamps.length > 0 && recentEmbeddingTimestamps[0] < cutoff) {
+    recentEmbeddingTimestamps.shift();
   }
-  return true;
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+export function parseRetryDelayMs(err: unknown): number | null {
+  const parts: string[] = [];
+  if (err instanceof Error && err.message) {
+    parts.push(err.message);
+  }
+  if (err && typeof err === 'object') {
     try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      if (!isRetryableError(err) || attempt >= maxRetries) {
-        break;
-      }
-      const delayMs = 400 * Math.pow(2, attempt);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      parts.push(JSON.stringify(err));
+    } catch {
+      // Ignore circular reference
+    }
+  } else if (err != null) {
+    parts.push(String(err));
+  }
+  const msg = parts.join('\n');
+
+  // Matches `"retryDelay": "31s"`, `"retryDelay":"31.5s"`, or `Please retry in 31.831150838s.`
+  const jsonMatch = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/i);
+  if (jsonMatch) {
+    const secs = Number(jsonMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.ceil(secs * 1000);
     }
   }
-  throw lastError;
+  const textMatch = msg.match(/retry in\s+(\d+(?:\.\d+)?)s/i);
+  if (textMatch) {
+    const secs = Number(textMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.ceil(secs * 1000);
+    }
+  }
+  return null;
+}
+
+async function waitForEmbeddingBudget(itemCount: number, deadlineAt: number): Promise<void> {
+  while (true) {
+    const now = Date.now();
+    pruneEmbeddingWindow(now);
+    const available = EMBED_RPM_SAFE_BUDGET - recentEmbeddingTimestamps.length;
+    if (available >= itemCount) {
+      for (let i = 0; i < itemCount; i++) {
+        recentEmbeddingTimestamps.push(now);
+      }
+      return;
+    }
+
+    // Wait until enough entries expire from the 62s window so `itemCount` fits
+    const neededToExpire = itemCount - Math.max(0, available);
+    const pivotIdx = Math.min(neededToExpire - 1, recentEmbeddingTimestamps.length - 1);
+    const pivotTs = recentEmbeddingTimestamps[pivotIdx] ?? now;
+    const waitMs = Math.max(500, pivotTs + EMBED_WINDOW_MS - now + 250);
+
+    if (now + waitMs >= deadlineAt - 5_000) {
+      throw new QuizGenerationError(
+        'Gemini embedding quota window exhausted while indexing document. Please wait ~30 seconds and retry.',
+        { statusCode: 429, category: 'RATE_LIMIT', retryable: false }
+      );
+    }
+
+    console.info(
+      `[Embeddings] Pacing batch of ${itemCount} item(s): waiting ${Math.ceil(waitMs / 1000)}s to stay within 100 req/min quota (${recentEmbeddingTimestamps.length}/${EMBED_RPM_SAFE_BUDGET} used in window).`
+    );
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
 }
 
 export async function embedTexts(texts: string[]): Promise<number[][]> {
@@ -58,9 +105,13 @@ export async function embedTexts(texts: string[]): Promise<number[][]> {
   const ai = getAiClient();
   const vectors: number[][] = [];
   const BATCH_SIZE = 20;
+  const EMBED_DEADLINE_MS = 270_000;
+  const deadlineAt = Date.now() + EMBED_DEADLINE_MS;
   let expectedDimensions: number | null = null;
 
-  console.info(`[Embeddings] Submitting ${texts.length} chunk(s) to gemini-embedding-2 (batchSize=${BATCH_SIZE}).`);
+  console.info(
+    `[Embeddings] Submitting ${texts.length} chunk(s) to gemini-embedding-2 (batchSize=${BATCH_SIZE}, safeBudget=${EMBED_RPM_SAFE_BUDGET}/min).`
+  );
 
   for (let i = 0; i < texts.length; i += BATCH_SIZE) {
     const batchIndex = Math.floor(i / BATCH_SIZE) + 1;
@@ -74,18 +125,95 @@ export async function embedTexts(texts: string[]): Promise<number[][]> {
       parts: [{ text }],
     }));
 
+    if (i > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+
     let result;
-    try {
-      result = await withRetry(() =>
-        ai.models.embedContent({
+    const maxRetries = 4;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      await waitForEmbeddingBudget(batch.length, deadlineAt);
+      try {
+        result = await ai.models.embedContent({
           model: 'gemini-embedding-2',
           contents: batchContents,
-        })
+        });
+        break;
+      } catch (err) {
+        const safeMessage = err instanceof Error ? err.message : String(err);
+        const status = extractHttpStatus(err);
+        const upperMsg = safeMessage.toUpperCase();
+        const is429 =
+          status === 429 ||
+          upperMsg.includes('RESOURCE_EXHAUSTED') ||
+          upperMsg.includes('RATE LIMIT') ||
+          upperMsg.includes('QUOTA');
+
+        const isNonRetryableAuthOrArg =
+          upperMsg.includes('API_KEY_INVALID') ||
+          upperMsg.includes('PERMISSION_DENIED') ||
+          upperMsg.includes('INVALID_ARGUMENT') ||
+          upperMsg.includes('NOT_FOUND') ||
+          status === 400 ||
+          status === 401 ||
+          status === 403;
+
+        if (isNonRetryableAuthOrArg || attempt >= maxRetries) {
+          console.error(
+            `[Embeddings] Batch ${batchIndex} API error (submitted=${batch.length}): ${safeMessage}`
+          );
+          if (is429) {
+            throw new QuizGenerationError(
+              'Gemini embedding rate limit reached (429). Please wait ~30 seconds and try again.',
+              { statusCode: 429, category: 'RATE_LIMIT', retryable: false }
+            );
+          }
+          throw classifyGeminiError(err);
+        }
+
+        if (is429) {
+          const parsedDelay = parseRetryDelayMs(err);
+          // If retry delay exceeds 90s (e.g., daily quota exhausted), fail fast with clear 429
+          if (parsedDelay !== null && parsedDelay > 90_000) {
+            console.error(
+              `[Embeddings] Batch ${batchIndex} quota delay too long (${parsedDelay}ms): ${safeMessage}`
+            );
+            throw new QuizGenerationError(
+              'Gemini API daily embedding quota reached (429). Please try again later.',
+              { statusCode: 429, category: 'RATE_LIMIT', retryable: false }
+            );
+          }
+          const baseWait = Math.max(parsedDelay ?? 32_000, 2_000 * Math.pow(2, attempt));
+          const jitter = 250 + Math.floor(Math.random() * 650);
+          const waitMs = Math.min(baseWait + jitter, 68_000);
+          if (Date.now() + waitMs >= deadlineAt - 5_000) {
+            throw new QuizGenerationError(
+              'Gemini embedding rate limit reached (429). Please wait ~30 seconds and try again.',
+              { statusCode: 429, category: 'RATE_LIMIT', retryable: false }
+            );
+          }
+          // Reset local window tracker after an authoritative server 429 pause
+          console.warn(
+            `[Embeddings] Batch ${batchIndex} hit 429 rate limit (attempt ${attempt + 1}/${maxRetries + 1}). Waiting ${Math.ceil(waitMs / 1000)}s before retrying...`
+          );
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+          recentEmbeddingTimestamps.length = 0;
+          continue;
+        }
+
+        const transientWaitMs = 2_000 * Math.pow(2, attempt) + Math.floor(Math.random() * 400);
+        console.warn(
+          `[Embeddings] Batch ${batchIndex} transient error (attempt ${attempt + 1}), retrying in ${transientWaitMs}ms: ${safeMessage}`
+        );
+        await new Promise((resolve) => setTimeout(resolve, transientWaitMs));
+      }
+    }
+
+    if (!result) {
+      throw new QuizGenerationError(
+        'Gemini embedding service failed to return vectors.',
+        { statusCode: 503, category: 'UNAVAILABLE', retryable: true }
       );
-    } catch (err) {
-      const safeMessage = err instanceof Error ? err.message : String(err);
-      console.error(`[Embeddings] Batch ${batchIndex} API error (submitted=${batch.length}): ${safeMessage}`);
-      throw err;
     }
 
     const embeddings = Array.isArray(result.embeddings) ? result.embeddings : [];
@@ -164,17 +292,20 @@ export async function rewriteFollowUpQuery(params: {
   const systemInstruction =
     'Rewrite the latest student follow-up question into a single clear, standalone search query using the recent conversation context so it can retrieve relevant passages from the study document without relying on pronouns like "it", "that", or "they". If the latest question is already standalone, return it unchanged. Output ONLY the search query text with no quotes or extra explanation.';
 
-  const models: QuizModelId[] = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
-  for (const model of models) {
+  const stages: Array<{ model: QuizModelId; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  ];
+  for (const stage of stages) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 8_000);
     try {
       const resp = await ai.models.generateContent({
-        model,
+        model: stage.model,
         contents: prompt,
         config: {
           abortSignal: controller.signal,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          thinkingConfig: { thinkingLevel: stage.thinkingLevel },
           systemInstruction,
         },
       });
@@ -186,7 +317,7 @@ export async function rewriteFollowUpQuery(params: {
         return rewritten;
       }
     } catch (err) {
-      console.warn(`[Retrieval] Query rewrite failed on ${model}, trying fallback if available:`, err);
+      console.warn(`[Retrieval] Query rewrite failed on ${stage.model}, trying fallback if available:`, err);
     } finally {
       clearTimeout(timer);
     }
@@ -212,7 +343,11 @@ export async function rerankChunksWithGemini(params: {
   const formattedCandidates = candidates
     .map((c, idx) => {
       const excerpt = c.content.length > 750 ? `${c.content.slice(0, 750)}...` : c.content;
-      return `[${idx}] (Page ${c.pageNumber}, hybridScore=${c.score.toFixed(3)})\n${excerpt}`;
+      const docLabel = c.filename || c.documentTitle;
+      const meta = docLabel
+        ? `File: ${docLabel}, Page ${c.pageNumber}, hybridScore=${c.score.toFixed(3)}`
+        : `Page ${c.pageNumber}, hybridScore=${c.score.toFixed(3)}`;
+      return `[${idx}] (${meta})\n${excerpt}`;
     })
     .join('\n\n---\n\n');
 
@@ -309,15 +444,19 @@ export async function* streamDocumentAnswer(params: {
   question: string;
   chunks: RetrievedChunk[];
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  multiDocument?: boolean;
 }) {
   const ai = getAiClient();
-  const { question, chunks, history } = params;
+  const { question, chunks, history, multiDocument = false } = params;
 
   const contextBlock = chunks
-    .map(
-      (chunk, idx) =>
-        `[Excerpt ${idx + 1} | Page ${chunk.pageNumber}]\n${chunk.content}`
-    )
+    .map((chunk, idx) => {
+      const docLabel = chunk.filename || chunk.documentTitle;
+      if (multiDocument && docLabel) {
+        return `[Excerpt ${idx + 1} | File: ${docLabel} | Page ${chunk.pageNumber}]\n${chunk.content}`;
+      }
+      return `[Excerpt ${idx + 1} | Page ${chunk.pageNumber}]\n${chunk.content}`;
+    })
     .join('\n\n---\n\n');
 
   const recentHistory = history
@@ -333,8 +472,9 @@ export async function* streamDocumentAnswer(params: {
     .filter(Boolean)
     .join('\n');
 
-  const systemInstruction =
-    'Answer strictly and ONLY from the retrieved document context provided above. Never use outside knowledge, assumptions, or facts not present in the retrieved excerpts. If the answer is not in the retrieved document context, clearly state that the document does not contain that information. When the context supports an answer, be clear, concise, and cite exact source page numbers inline (for example: Page 4).';
+  const systemInstruction = multiDocument
+    ? 'Answer strictly and ONLY from the retrieved document context provided above across the user\'s uploaded documents. Never use outside knowledge, assumptions, or facts not present in the retrieved excerpts. If the answer is not in the retrieved document context, clearly state that the uploaded documents do not contain that information. When the context supports an answer, be clear, concise, and cite the exact file name and page number inline (for example: Notes.pdf, Page 4).'
+    : 'Answer strictly and ONLY from the retrieved document context provided above. Never use outside knowledge, assumptions, or facts not present in the retrieved excerpts. If the answer is not in the retrieved document context, clearly state that the document does not contain that information. When the context supports an answer, be clear, concise, and cite exact source page numbers inline (for example: Page 4).';
 
   const stages: Array<{
     model: QuizModelId;
@@ -981,5 +1121,673 @@ Generate EXACTLY ${numQuestions} distinct multiple-choice questions (strictly ${
       'All Gemini quiz models are temporarily unavailable (503). Please try again shortly.',
       { statusCode: 503, category: 'UNAVAILABLE', retryable: true }
     )
+  );
+}
+
+// ---------- Gemini Vision OCR for Scanned PDFs ----------
+
+export async function ocrPdfPageImageWithGemini(params: {
+  imageBase64: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  pageNumber: number;
+  totalPages: number;
+}): Promise<{ pageNumber: number; text: string }> {
+  const ai = getAiClient();
+  const { imageBase64, mimeType, pageNumber, totalPages } = params;
+
+  const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, '').trim();
+  if (!cleanBase64) {
+    throw new Error(`OCR image data for page ${pageNumber} was empty.`);
+  }
+
+  const imagePart = {
+    inlineData: {
+      mimeType,
+      data: cleanBase64,
+    },
+  };
+  const textPart = {
+    text: `Perform accurate OCR on page ${pageNumber} of ${totalPages} from this scanned study document. Transcribe all legible text verbatim, preserving headings, bullet points, paragraphs, and table text as clean plain text. Do not summarize, comment, or add markdown code fences. If the page is completely blank or contains no readable text, return an empty string.`,
+  };
+
+  const models: Array<{ model: QuizModelId; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  ];
+
+  let lastError: unknown = null;
+  for (const stage of models) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 35_000);
+      try {
+        const response = await ai.models.generateContent({
+          model: stage.model,
+          contents: { parts: [imagePart, textPart] },
+          config: {
+            abortSignal: controller.signal,
+            thinkingConfig: { thinkingLevel: stage.thinkingLevel },
+            systemInstruction:
+              'You are a high-precision OCR engine for scanned academic documents. Output ONLY the transcribed plain text from the page image.',
+          },
+        });
+        const extracted = (response.text ?? '')
+          .replace(/\r\n/g, '\n')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim();
+        return { pageNumber, text: extracted };
+      } catch (err) {
+        lastError = err;
+        const classified = classifyGeminiError(err);
+        if (!classified.retryable) {
+          if (classified.category === 'RATE_LIMIT') break;
+          throw new Error(`OCR failed on page ${pageNumber}: ${classified.message}`);
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1500 + Math.floor(Math.random() * 400)));
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  const detail = lastError ? classifyGeminiError(lastError).message : 'OCR service unavailable.';
+  throw new Error(`OCR failed on page ${pageNumber}: ${detail}`);
+}
+
+export async function ocrPdfBufferWithGemini(
+  pdfBuffer: Buffer
+): Promise<Array<{ pageNumber: number; text: string }>> {
+  const ai = getAiClient();
+  const base64Pdf = pdfBuffer.toString('base64');
+
+  const pdfPart = {
+    inlineData: {
+      mimeType: 'application/pdf',
+      data: base64Pdf,
+    },
+  };
+  const textPart = {
+    text: 'This PDF is scanned and contains no embedded text layer. Perform OCR page by page on every page of the document and return a JSON array of objects, each with "pageNumber" (1-based integer) and "text" (the verbatim extracted plain text for that page). Skip completely blank pages.',
+  };
+
+  const models: Array<{ model: QuizModelId; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  ];
+
+  let lastError: unknown = null;
+  for (const stage of models) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90_000);
+    try {
+      const response = await ai.models.generateContent({
+        model: stage.model,
+        contents: { parts: [pdfPart, textPart] },
+        config: {
+          abortSignal: controller.signal,
+          thinkingConfig: { thinkingLevel: stage.thinkingLevel },
+          systemInstruction:
+            'You are a high-precision OCR engine for scanned PDF documents. Transcribe each page accurately and return JSON.',
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                pageNumber: { type: Type.INTEGER },
+                text: { type: Type.STRING },
+              },
+              required: ['pageNumber', 'text'],
+            },
+          },
+        },
+      });
+
+      const parsed = JSON.parse(stripJsonFences(response.text ?? '[]')) as Array<{
+        pageNumber?: unknown;
+        text?: unknown;
+      }>;
+      if (Array.isArray(parsed)) {
+        const cleanPages = parsed
+          .map((p, idx) => ({
+            pageNumber:
+              typeof p.pageNumber === 'number' && Number.isInteger(p.pageNumber) && p.pageNumber >= 1
+                ? p.pageNumber
+                : idx + 1,
+            text: typeof p.text === 'string' ? p.text.trim() : '',
+          }))
+          .filter((p) => p.text.length > 0);
+        if (cleanPages.length > 0) {
+          return cleanPages;
+        }
+      }
+    } catch (err) {
+      lastError = err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const detail = lastError ? classifyGeminiError(lastError).message : 'No readable text could be recognized via OCR.';
+  throw new Error(`OCR failed for scanned PDF: ${detail}`);
+}
+
+// ---------- Document Summary Generation ----------
+
+export interface GeneratedDocumentSummary {
+  summary: string;
+  keyPoints: string[];
+}
+
+export async function generateDocumentSummary(params: {
+  documentTitle: string;
+  contextChunks: Array<{ pageNumber: number; content: string }>;
+}): Promise<GeneratedDocumentSummary> {
+  const ai = getAiClient();
+  const formattedContext = params.contextChunks
+    .map((c) => `[Page ${c.pageNumber}]\n${c.content}`)
+    .join('\n\n');
+
+  const prompt = `Document: "${params.documentTitle}"\n\nStudy Material:\n${formattedContext}\n\nProvide a clear, concise summary (2-3 cohesive paragraphs) and 5 to 8 key bullet points with Page citations (e.g., "Page 3") grounded strictly in the material above.`;
+
+  const systemInstruction =
+    'You are an academic study assistant. Summarize the document strictly from the provided excerpts without inventing outside facts. Return valid JSON with "summary" (string) and "keyPoints" (array of 5 to 8 concise strings).';
+
+  const models: Array<{ model: QuizModelId; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  ];
+
+  let lastError: unknown = null;
+  for (const stage of models) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 35_000);
+    try {
+      const response = await ai.models.generateContent({
+        model: stage.model,
+        contents: prompt,
+        config: {
+          abortSignal: controller.signal,
+          thinkingConfig: { thinkingLevel: stage.thinkingLevel },
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: {
+                type: Type.STRING,
+                description: 'A cohesive 2-3 paragraph overview of the document.',
+              },
+              keyPoints: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: '5 to 8 concise key takeaways with page citations when applicable.',
+              },
+            },
+            required: ['summary', 'keyPoints'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse(stripJsonFences(response.text ?? '{}')) as {
+        summary?: unknown;
+        keyPoints?: unknown;
+      };
+      const summaryText = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
+      const keyPoints = Array.isArray(parsed.keyPoints)
+        ? parsed.keyPoints
+            .map((p) => (typeof p === 'string' ? p.trim() : ''))
+            .filter((p) => p.length > 0)
+            .slice(0, 12)
+        : [];
+
+      if (summaryText && keyPoints.length > 0) {
+        return { summary: summaryText, keyPoints };
+      }
+      throw new Error('Summary response was incomplete.');
+    } catch (err) {
+      lastError = err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const detail = lastError ? classifyGeminiError(lastError).message : 'Summary generation failed.';
+  throw new Error(detail);
+}
+
+// ---------- Flashcard Generation ----------
+
+export interface GeneratedFlashcard {
+  front: string;
+  back: string;
+  sourcePage: number;
+}
+
+export async function generateFlashcardsFromContext(params: {
+  documentTitle: string;
+  contextChunks: Array<{ pageNumber: number; content: string }>;
+  count?: number;
+}): Promise<GeneratedFlashcard[]> {
+  const ai = getAiClient();
+  const targetCount = Math.min(15, Math.max(5, params.count ?? 10));
+  const formattedContext = params.contextChunks
+    .map((c) => `[Page ${c.pageNumber}]\n${c.content}`)
+    .join('\n\n');
+
+  const prompt = `Document: "${params.documentTitle}"\n\nStudy Material:\n${formattedContext}\n\nGenerate ${targetCount} high-yield active-recall flashcards covering the most important concepts, definitions, processes, and relationships in the material above. Each flashcard must cite its sourcePage.`;
+
+  const systemInstruction =
+    `You are an academic flashcard creator. Generate ${targetCount} clear, distinct study flashcards strictly grounded in the provided excerpts. Each item must have "front" (concise question or term), "back" (clear, accurate answer/explanation), and "sourcePage" (1-based integer).`;
+
+  const models: Array<{ model: QuizModelId; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  ];
+
+  let lastError: unknown = null;
+  for (const stage of models) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 40_000);
+    try {
+      const response = await ai.models.generateContent({
+        model: stage.model,
+        contents: prompt,
+        config: {
+          abortSignal: controller.signal,
+          thinkingConfig: { thinkingLevel: stage.thinkingLevel },
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                front: { type: Type.STRING },
+                back: { type: Type.STRING },
+                sourcePage: { type: Type.INTEGER },
+              },
+              required: ['front', 'back', 'sourcePage'],
+            },
+          },
+        },
+      });
+
+      const parsed = JSON.parse(stripJsonFences(response.text ?? '[]')) as Array<{
+        front?: unknown;
+        back?: unknown;
+        sourcePage?: unknown;
+      }>;
+      if (Array.isArray(parsed)) {
+        const cards = parsed
+          .map((c) => ({
+            front: typeof c.front === 'string' ? c.front.trim() : '',
+            back: typeof c.back === 'string' ? c.back.trim() : '',
+            sourcePage:
+              typeof c.sourcePage === 'number' && Number.isInteger(c.sourcePage) && c.sourcePage >= 1
+                ? c.sourcePage
+                : 1,
+          }))
+          .filter((c) => c.front.length > 0 && c.back.length > 0)
+          .slice(0, targetCount);
+        if (cards.length > 0) {
+          return cards;
+        }
+      }
+      throw new Error('Flashcard response was empty.');
+    } catch (err) {
+      lastError = err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const detail = lastError ? classifyGeminiError(lastError).message : 'Flashcard generation failed.';
+  throw new Error(detail);
+}
+
+// ---------- Weak-Area Practice Quiz Generation ----------
+
+export interface MissedQuizTopic {
+  question: string;
+  correctAnswer: string;
+  userAnswer: string;
+  explanation?: string;
+  sourcePage?: number;
+}
+
+export async function generateWeakAreaQuizFromContext(params: {
+  documentTitle: string;
+  missedItems: MissedQuizTopic[];
+  contextChunks: Array<{ pageNumber: number; content: string }>;
+  numQuestions: AllowedQuizQuestionCount;
+  difficulty: 'easy' | 'medium' | 'hard';
+  onStatus?: (event: QuizStatusEvent) => void;
+}): Promise<GeneratedQuizQuestion[]> {
+  const missedBlock = params.missedItems
+    .slice(0, 12)
+    .map(
+      (item, idx) =>
+        `${idx + 1}. Missed Question: ${item.question}\n   Student answered: "${item.userAnswer || '(blank)'}" | Correct answer: "${item.correctAnswer}"${item.sourcePage ? ` (Page ${item.sourcePage})` : ''}${item.explanation ? `\n   Concept note: ${item.explanation}` : ''}`
+    )
+    .join('\n\n');
+
+  const formattedContext = params.contextChunks
+    .map((c) => `[Page ${c.pageNumber}]\n${c.content}`)
+    .join('\n\n');
+
+  const ai = getAiClient();
+  const prompt = `Document: "${params.documentTitle}"
+Difficulty: ${params.difficulty}
+Number of questions requested: ${params.numQuestions}
+
+Topics / Questions the Student Previously Got Wrong:
+${missedBlock}
+
+Relevant Study Material:
+${formattedContext}
+
+Generate EXACTLY ${params.numQuestions} NEW, distinct multiple-choice practice questions (strictly ${params.numQuestions} items in the JSON array) specifically targeting the weak topics and misconceptions shown in the missed questions above, grounded in the study material. Do not repeat the exact wording of the previous questions; create fresh questions that test mastery of those same concepts.`;
+
+  const systemInstruction = `You are a targeted academic tutor building a weak-area remediation quiz. Focus strictly on the concepts the student previously missed and ground every question in the provided study material. Return a JSON array of EXACTLY ${params.numQuestions} objects. Each object MUST have: question (string), options (array of exactly 4 distinct strings), correctAnswer (string matching one of the 4 options verbatim), explanation (concise 1-2 sentence explanation grounded in the text), and sourcePage (integer).`;
+
+  const startedAt = Date.now();
+  const deadlineAt = startedAt + OVERALL_QUIZ_DEADLINE_MS;
+  const perAttemptTimeoutMs = getPerAttemptTimeoutMs(params.numQuestions);
+  const modelStages: Array<{
+    model: QuizModelId;
+    thinkingLevel: ThinkingLevel;
+    maxRetries: number;
+  }> = [
+    { model: PRIMARY_QUIZ_MODEL, thinkingLevel: ThinkingLevel.LOW, maxRetries: MAX_PRIMARY_RETRIES },
+    { model: FALLBACK_QUIZ_MODEL, thinkingLevel: ThinkingLevel.MINIMAL, maxRetries: MAX_FALLBACK_RETRIES },
+  ];
+
+  let globalAttempt = 0;
+  let lastClassifiedError: QuizGenerationError | null = null;
+
+  for (let stageIdx = 0; stageIdx < modelStages.length; stageIdx++) {
+    const stage = modelStages[stageIdx];
+    const maxAttemptsForStage = 1 + stage.maxRetries;
+
+    for (let stageAttempt = 0; stageAttempt < maxAttemptsForStage; stageAttempt++) {
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs < MIN_REMAINING_FOR_ATTEMPT_MS) {
+        throw (
+          lastClassifiedError ??
+          new QuizGenerationError('Quiz generation exceeded the server time limit. Please retry.', {
+            statusCode: 504,
+            category: 'TIMEOUT',
+            retryable: true,
+          })
+        );
+      }
+
+      globalAttempt++;
+      if (globalAttempt === 1) {
+        params.onStatus?.({ state: 'generating', attempt: globalAttempt, model: stage.model });
+      }
+
+      try {
+        const rawText = await callQuizModel({
+          ai,
+          model: stage.model,
+          thinkingLevel: stage.thinkingLevel,
+          prompt,
+          systemInstruction,
+          timeoutMs: Math.min(perAttemptTimeoutMs, remainingMs),
+        });
+        return validateQuizPayload(rawText, params.numQuestions);
+      } catch (err) {
+        const classified = classifyGeminiError(err);
+        lastClassifiedError = classified;
+        if (!classified.retryable) {
+          if (classified.category === 'RATE_LIMIT' && stageIdx < modelStages.length - 1) {
+            break;
+          }
+          throw classified;
+        }
+        const hasMoreInStage = stageAttempt < stage.maxRetries;
+        const hasFallback = stageIdx < modelStages.length - 1;
+        if (!hasMoreInStage && !hasFallback) break;
+        const baseDelay = hasMoreInStage
+          ? (RETRY_BACKOFF_DELAYS_MS[stageAttempt] ?? RETRY_BACKOFF_DELAYS_MS[RETRY_BACKOFF_DELAYS_MS.length - 1])
+          : RETRY_BACKOFF_DELAYS_MS[0];
+        const delayMs = computeBackoffWithJitter(baseDelay);
+        if (deadlineAt - Date.now() - delayMs < MIN_REMAINING_FOR_ATTEMPT_MS) {
+          throw classified;
+        }
+        const nextModel = hasMoreInStage ? stage.model : modelStages[stageIdx + 1].model;
+        params.onStatus?.({
+          state: 'retrying',
+          attempt: globalAttempt + 1,
+          model: nextModel,
+          httpStatus: classified.statusCode,
+          delayMs,
+        });
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+
+  throw (
+    lastClassifiedError ??
+    new QuizGenerationError('Unable to generate weak-area practice quiz right now. Please try again.', {
+      statusCode: 503,
+      category: 'UNAVAILABLE',
+      retryable: true,
+    })
+  );
+}
+
+// ---------- RAG Evaluation & Grading ----------
+
+export type EvaluationVerdict = 'correct' | 'partly_correct' | 'wrong';
+
+export interface EvaluationGradeResult {
+  verdict: EvaluationVerdict;
+  score: 1 | 0.5 | 0;
+  reason: string;
+}
+
+export async function generateRagAnswerOnce(params: {
+  question: string;
+  chunks: RetrievedChunk[];
+}): Promise<string> {
+  const ai = getAiClient();
+  const { question, chunks } = params;
+
+  const contextBlock = chunks
+    .map((chunk, idx) => `[Excerpt ${idx + 1} | Page ${chunk.pageNumber}]\n${chunk.content}`)
+    .join('\n\n---\n\n');
+
+  const prompt = `Retrieved document context:\n${contextBlock}\n\nStudent question: ${question}`;
+  const systemInstruction =
+    'Answer strictly and ONLY from the retrieved document context provided above. Never use outside knowledge, assumptions, or facts not present in the retrieved excerpts. If the answer is not in the retrieved document context, clearly state that the document does not contain that information. When the context supports an answer, be clear, concise, and cite exact source page numbers inline (for example: Page 4).';
+
+  const stages: Array<{ model: QuizModelId; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  ];
+
+  let lastError: QuizGenerationError | null = null;
+  for (let stageIdx = 0; stageIdx < stages.length; stageIdx++) {
+    const stage = stages[stageIdx];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 25_000);
+
+      try {
+        const resp = await ai.models.generateContent({
+          model: stage.model,
+          contents: prompt,
+          config: {
+            abortSignal: controller.signal,
+            thinkingConfig: { thinkingLevel: stage.thinkingLevel },
+            systemInstruction,
+          },
+        });
+        const text = (resp.text ?? '').trim();
+        return text || "I couldn't find the answer to that in this document.";
+      } catch (err) {
+        const wrapped =
+          timedOut || (err instanceof Error && err.name === 'AbortError')
+            ? new QuizGenerationError('RAG answer generation timed out.', {
+                statusCode: 504,
+                category: 'TIMEOUT',
+                retryable: true,
+              })
+            : classifyGeminiError(err);
+        lastError = wrapped;
+        if (!wrapped.retryable) {
+          if (wrapped.category === 'RATE_LIMIT' && stageIdx < stages.length - 1) {
+            break;
+          }
+          throw wrapped;
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1500 + Math.floor(Math.random() * 400)));
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  throw (
+    lastError ??
+    new QuizGenerationError('Failed to generate RAG answer during evaluation.', {
+      statusCode: 503,
+      category: 'UNAVAILABLE',
+      retryable: true,
+    })
+  );
+}
+
+export async function gradeEvaluationAnswer(params: {
+  question: string;
+  expectedAnswer: string;
+  generatedAnswer: string;
+}): Promise<EvaluationGradeResult> {
+  const ai = getAiClient();
+  const prompt = [
+    `Question: ${params.question}`,
+    `Expected Reference Answer: ${params.expectedAnswer}`,
+    `Generated RAG Answer: ${params.generatedAnswer}`,
+    'Grade the Generated RAG Answer strictly against the Expected Reference Answer as one of: "correct", "partly_correct", or "wrong", and explain briefly why.',
+  ].join('\n\n');
+
+  const systemInstruction = `You are a strict, consistent academic evaluator grading an AI study assistant's RAG response against an expected reference answer.
+Rubric:
+- "correct": The generated answer accurately conveys all key facts/concepts in the expected answer without contradicting it (extra helpful context from the document is fine).
+- "partly_correct": The generated answer captures part of the expected answer accurately, but misses key details, is incomplete, or contains minor vagueness.
+- "wrong": The generated answer is factually incorrect, contradicts the expected answer, misses the core point, or claims the document lacks the answer when it should answer it.
+
+Return JSON with "verdict" ("correct" | "partly_correct" | "wrong") and "reason" (1 concise sentence explaining the grade).`;
+
+  const stages: Array<{ model: QuizModelId; thinkingLevel: ThinkingLevel }> = [
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+  ];
+
+  let lastError: QuizGenerationError | null = null;
+  for (let stageIdx = 0; stageIdx < stages.length; stageIdx++) {
+    const stage = stages[stageIdx];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 20_000);
+
+      try {
+        const resp = await ai.models.generateContent({
+          model: stage.model,
+          contents: prompt,
+          config: {
+            abortSignal: controller.signal,
+            thinkingConfig: { thinkingLevel: stage.thinkingLevel },
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                verdict: {
+                  type: Type.STRING,
+                  description: 'Exact verdict string: "correct", "partly_correct", or "wrong".',
+                },
+                reason: {
+                  type: Type.STRING,
+                  description: 'Brief 1-sentence justification for the verdict.',
+                },
+              },
+              required: ['verdict', 'reason'],
+            },
+          },
+        });
+
+        const parsed = JSON.parse(stripJsonFences(resp.text ?? '{}')) as {
+          verdict?: unknown;
+          reason?: unknown;
+        };
+
+        const rawVerdict = typeof parsed.verdict === 'string' ? parsed.verdict.trim().toLowerCase() : '';
+        const verdict: EvaluationVerdict =
+          rawVerdict === 'correct'
+            ? 'correct'
+            : rawVerdict === 'partly_correct' || rawVerdict === 'partly correct'
+              ? 'partly_correct'
+              : 'wrong';
+        const score: 1 | 0.5 | 0 =
+          verdict === 'correct' ? 1 : verdict === 'partly_correct' ? 0.5 : 0;
+        const reason =
+          typeof parsed.reason === 'string' && parsed.reason.trim().length > 0
+            ? parsed.reason.trim().slice(0, 900)
+            : verdict === 'correct'
+              ? 'Matches expected answer.'
+              : verdict === 'partly_correct'
+                ? 'Partially matches expected answer.'
+                : 'Does not match expected answer.';
+
+        return { verdict, score, reason };
+      } catch (err) {
+        const wrapped =
+          timedOut || (err instanceof Error && err.name === 'AbortError')
+            ? new QuizGenerationError('Evaluation grading timed out.', {
+                statusCode: 504,
+                category: 'TIMEOUT',
+                retryable: true,
+              })
+            : classifyGeminiError(err);
+        lastError = wrapped;
+        if (!wrapped.retryable) {
+          if (wrapped.category === 'RATE_LIMIT' && stageIdx < stages.length - 1) {
+            break;
+          }
+          throw wrapped;
+        }
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 1500 + Math.floor(Math.random() * 400)));
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  throw (
+    lastError ??
+    new QuizGenerationError('Failed to grade evaluation answer.', {
+      statusCode: 503,
+      category: 'UNAVAILABLE',
+      retryable: true,
+    })
   );
 }

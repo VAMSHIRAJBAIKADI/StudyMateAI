@@ -120,6 +120,20 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidChatSourceItem(src) {
+      return src is map
+        && src.keys().hasAll(['pageNumber', 'score', 'excerpt'])
+        && src.keys().hasOnly(['pageNumber', 'score', 'excerpt', 'documentId', 'documentTitle', 'filename'])
+        && src.pageNumber is int
+        && src.pageNumber >= 1
+        && src.score is number
+        && src.excerpt is string
+        && src.excerpt.size() <= 500
+        && (!src.keys().hasAny(['documentId']) || isValidId(src.documentId))
+        && (!src.keys().hasAny(['documentTitle']) || (src.documentTitle is string && src.documentTitle.size() <= 200))
+        && (!src.keys().hasAny(['filename']) || (src.filename is string && src.filename.size() <= 200));
+    }
+
     function isValidChatMessage(data, userId, documentId, messageId) {
       return data.keys().hasAll([
           'id',
@@ -156,19 +170,325 @@ service cloud.firestore {
         && data.content.size() <= 20000
         && data.sources is list
         && data.sources.size() <= 10
-        && (
-          data.sources.size() == 0 || (
-            data.sources[0] is map
-            && data.sources[0].keys().hasAll(['pageNumber', 'score', 'excerpt'])
-            && data.sources[0].keys().hasOnly(['pageNumber', 'score', 'excerpt'])
-            && data.sources[0].pageNumber is int
-            && data.sources[0].pageNumber >= 1
-            && data.sources[0].score is number
-            && data.sources[0].excerpt is string
-            && data.sources[0].excerpt.size() <= 500
-          )
-        )
+        && (data.sources.size() == 0 || isValidChatSourceItem(data.sources[0]))
         && data.createdAt is timestamp;
+    }
+
+    function isValidDocumentSummary(data, userId, documentId) {
+      return data.keys().hasAll([
+          'userId',
+          'documentId',
+          'documentTitle',
+          'summary',
+          'keyPoints',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'documentId',
+          'documentTitle',
+          'summary',
+          'keyPoints',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.documentId)
+        && data.documentId == documentId
+        && data.documentTitle is string
+        && data.documentTitle.size() >= 1
+        && data.documentTitle.size() <= 200
+        && data.summary is string
+        && data.summary.size() >= 1
+        && data.summary.size() <= 15000
+        && data.keyPoints is list
+        && data.keyPoints.size() >= 1
+        && data.keyPoints.size() <= 30
+        && data.keyPoints[0] is string
+        && data.keyPoints[0].size() >= 1
+        && data.keyPoints[0].size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserFlashcard(data, userId, cardId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'documentId',
+          'documentTitle',
+          'front',
+          'back',
+          'sourcePage',
+          'sourceType',
+          'status',
+          'lastRating',
+          'easeFactor',
+          'intervalDays',
+          'repetitions',
+          'nextReviewAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'userId',
+          'documentId',
+          'documentTitle',
+          'front',
+          'back',
+          'sourcePage',
+          'sourceType',
+          'status',
+          'lastRating',
+          'easeFactor',
+          'intervalDays',
+          'repetitions',
+          'nextReviewAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == cardId
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.documentId)
+        && data.documentTitle is string
+        && data.documentTitle.size() >= 1
+        && data.documentTitle.size() <= 200
+        && data.front is string
+        && data.front.size() >= 1
+        && data.front.size() <= 2000
+        && data.back is string
+        && data.back.size() >= 1
+        && data.back.size() <= 5000
+        && data.sourcePage is int
+        && data.sourcePage >= 0
+        && data.sourcePage <= 10000
+        && data.sourceType is string
+        && (data.sourceType == 'generated' || data.sourceType == 'custom' || data.sourceType == 'quiz')
+        && data.status is string
+        && (data.status == 'learning' || data.status == 'mastered')
+        && data.lastRating is string
+        && (data.lastRating == 'none' || data.lastRating == 'again' || data.lastRating == 'good' || data.lastRating == 'easy')
+        && data.easeFactor is number
+        && data.easeFactor >= 1.0
+        && data.easeFactor <= 5.0
+        && data.intervalDays is number
+        && data.intervalDays >= 0
+        && data.intervalDays <= 3650
+        && data.repetitions is int
+        && data.repetitions >= 0
+        && data.repetitions <= 1000
+        && data.nextReviewAt is string
+        && data.nextReviewAt.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidQuizQuestionItem(item) {
+      return item is map
+        && item.keys().hasAll(['question', 'options', 'correctAnswer', 'explanation', 'sourcePage'])
+        && item.keys().hasOnly(['question', 'options', 'correctAnswer', 'explanation', 'sourcePage'])
+        && item.question is string
+        && item.question.size() >= 1
+        && item.question.size() <= 1000
+        && item.options is list
+        && item.options.size() == 4
+        && item.options[0] is string
+        && item.options[0].size() <= 500
+        && item.correctAnswer is string
+        && item.correctAnswer.size() <= 500
+        && item.explanation is string
+        && item.explanation.size() <= 2000
+        && item.sourcePage is int
+        && item.sourcePage >= 0;
+    }
+
+    function isValidUserQuizResult(data, userId, quizId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'documentId',
+          'documentTitle',
+          'difficulty',
+          'mode',
+          'questionCount',
+          'score',
+          'questions',
+          'answers',
+          'weakTopics',
+          'completedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'userId',
+          'documentId',
+          'documentTitle',
+          'difficulty',
+          'mode',
+          'questionCount',
+          'score',
+          'questions',
+          'answers',
+          'weakTopics',
+          'completedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == quizId
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.documentId)
+        && data.documentTitle is string
+        && data.documentTitle.size() >= 1
+        && data.documentTitle.size() <= 200
+        && data.difficulty is string
+        && (data.difficulty == 'easy' || data.difficulty == 'medium' || data.difficulty == 'hard')
+        && data.mode is string
+        && (data.mode == 'standard' || data.mode == 'weak_areas')
+        && data.questionCount is int
+        && data.questionCount >= 1
+        && data.questionCount <= 20
+        && data.score is int
+        && data.score >= 0
+        && data.score <= data.questionCount
+        && data.questions is list
+        && data.questions.size() >= 1
+        && data.questions.size() <= 20
+        && isValidQuizQuestionItem(data.questions[0])
+        && data.answers is list
+        && data.answers.size() >= 1
+        && data.answers.size() <= 20
+        && data.answers[0] is string
+        && data.answers[0].size() <= 500
+        && data.weakTopics is list
+        && data.weakTopics.size() <= 20
+        && (data.weakTopics.size() == 0 || (data.weakTopics[0] is string && data.weakTopics[0].size() <= 500))
+        && data.completedAt is string
+        && data.completedAt.size() >= 1
+        && data.completedAt.size() <= 64
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEvaluationResultItem(item) {
+      return item is map
+        && item.keys().hasAll([
+          'index',
+          'question',
+          'expectedAnswer',
+          'generatedAnswer',
+          'verdict',
+          'score',
+          'reason',
+          'sources'
+        ])
+        && item.keys().hasOnly([
+          'index',
+          'question',
+          'expectedAnswer',
+          'generatedAnswer',
+          'verdict',
+          'score',
+          'reason',
+          'sources'
+        ])
+        && item.index is int
+        && item.index >= 1
+        && item.index <= 20
+        && item.question is string
+        && item.question.size() >= 1
+        && item.question.size() <= 1000
+        && item.expectedAnswer is string
+        && item.expectedAnswer.size() >= 1
+        && item.expectedAnswer.size() <= 2000
+        && item.generatedAnswer is string
+        && item.generatedAnswer.size() <= 4000
+        && item.verdict is string
+        && (item.verdict == 'correct' || item.verdict == 'partly_correct' || item.verdict == 'wrong')
+        && item.score is number
+        && item.score >= 0
+        && item.score <= 1
+        && item.reason is string
+        && item.reason.size() <= 1000
+        && item.sources is list
+        && item.sources.size() <= 6
+        && (item.sources.size() == 0 || isValidChatSourceItem(item.sources[0]));
+    }
+
+    function isValidEvaluationRun(data, userId, runId) {
+      return data.keys().hasAll([
+          'id',
+          'userId',
+          'documentId',
+          'documentTitle',
+          'label',
+          'totalQuestions',
+          'correctCount',
+          'partlyCorrectCount',
+          'wrongCount',
+          'accuracyPercent',
+          'results',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id',
+          'userId',
+          'documentId',
+          'documentTitle',
+          'label',
+          'totalQuestions',
+          'correctCount',
+          'partlyCorrectCount',
+          'wrongCount',
+          'accuracyPercent',
+          'results',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == runId
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.documentId)
+        && data.documentTitle is string
+        && data.documentTitle.size() >= 1
+        && data.documentTitle.size() <= 200
+        && data.label is string
+        && data.label.size() >= 1
+        && data.label.size() <= 100
+        && data.totalQuestions is int
+        && data.totalQuestions >= 1
+        && data.totalQuestions <= 20
+        && data.correctCount is int
+        && data.correctCount >= 0
+        && data.correctCount <= data.totalQuestions
+        && data.partlyCorrectCount is int
+        && data.partlyCorrectCount >= 0
+        && data.partlyCorrectCount <= data.totalQuestions
+        && data.wrongCount is int
+        && data.wrongCount >= 0
+        && data.wrongCount <= data.totalQuestions
+        && data.accuracyPercent is int
+        && data.accuracyPercent >= 0
+        && data.accuracyPercent <= 100
+        && data.results is list
+        && data.results.size() >= 1
+        && data.results.size() <= 20
+        && isValidEvaluationResultItem(data.results[0])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     match /users/{userId}/public/profile {
@@ -281,6 +601,136 @@ service cloud.firestore {
           && isSignedInOwner(userId)
           && existing().userId == request.auth.uid;
       }
+    }
+
+    match /users/{userId}/summaries/{documentId} {
+      allow get: if isValidId(userId)
+        && isValidId(documentId)
+        && isSignedInOwner(userId)
+        && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isValidId(userId)
+        && isSignedInOwner(userId)
+        && existing().userId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(documentId)
+        && isSignedInOwner(userId)
+        && isValidDocumentSummary(incoming(), userId, documentId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(documentId)
+        && isSignedInOwner(userId)
+        && isValidDocumentSummary(incoming(), userId, documentId)
+        && incoming().userId == existing().userId
+        && incoming().documentId == existing().documentId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'documentTitle',
+          'summary',
+          'keyPoints',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId)
+        && isValidId(documentId)
+        && isSignedInOwner(userId)
+        && existing().userId == request.auth.uid;
+    }
+
+    match /users/{userId}/flashcards/{cardId} {
+      allow get: if isValidId(userId)
+        && isValidId(cardId)
+        && isSignedInOwner(userId)
+        && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isValidId(userId)
+        && isSignedInOwner(userId)
+        && existing().userId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(cardId)
+        && isSignedInOwner(userId)
+        && isValidUserFlashcard(incoming(), userId, cardId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(cardId)
+        && isSignedInOwner(userId)
+        && isValidUserFlashcard(incoming(), userId, cardId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().documentId == existing().documentId
+        && incoming().sourceType == existing().sourceType
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'lastRating',
+          'easeFactor',
+          'intervalDays',
+          'repetitions',
+          'nextReviewAt',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId)
+        && isValidId(cardId)
+        && isSignedInOwner(userId)
+        && existing().userId == request.auth.uid;
+    }
+
+    match /users/{userId}/quizzes/{quizId} {
+      allow get: if isValidId(userId)
+        && isValidId(quizId)
+        && isSignedInOwner(userId)
+        && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isValidId(userId)
+        && isSignedInOwner(userId)
+        && existing().userId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(quizId)
+        && isSignedInOwner(userId)
+        && isValidUserQuizResult(incoming(), userId, quizId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidId(quizId)
+        && isSignedInOwner(userId)
+        && isValidUserQuizResult(incoming(), userId, quizId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().documentId == existing().documentId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'score',
+          'answers',
+          'weakTopics',
+          'completedAt',
+          'updatedAt'
+        ]);
+      allow delete: if isValidId(userId)
+        && isValidId(quizId)
+        && isSignedInOwner(userId)
+        && existing().userId == request.auth.uid;
+    }
+
+    match /users/{userId}/evaluations/{runId} {
+      allow get: if isValidId(userId)
+        && isValidId(runId)
+        && isSignedInOwner(userId)
+        && (resource == null || existing().userId == request.auth.uid);
+      allow list: if isValidId(userId)
+        && isSignedInOwner(userId)
+        && existing().userId == request.auth.uid;
+      allow create: if isValidId(userId)
+        && isValidId(runId)
+        && isSignedInOwner(userId)
+        && isValidEvaluationRun(incoming(), userId, runId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(userId)
+        && isValidId(runId)
+        && isSignedInOwner(userId)
+        && existing().userId == request.auth.uid;
     }
   }
 }

@@ -18,6 +18,8 @@ import {
   type ChatMessageRow,
   type ChatSessionRow,
   type DocumentRow,
+  type DocumentSummaryRow,
+  type EvaluationRunRow,
   type QuizRow,
   type UserRow,
 } from './server/db.ts';
@@ -26,13 +28,21 @@ import {
   classifyGeminiError,
   embedQuery,
   embedTexts,
+  generateDocumentSummary,
+  generateFlashcardsFromContext,
   generateQuizFromContext,
+  generateRagAnswerOnce,
+  generateWeakAreaQuizFromContext,
+  gradeEvaluationAnswer,
+  ocrPdfBufferWithGemini,
+  ocrPdfPageImageWithGemini,
   QuizGenerationError,
   rerankChunksWithGemini,
   rewriteFollowUpQuery,
   streamDocumentAnswer,
   type AllowedQuizQuestionCount,
   type GeneratedQuizQuestion,
+  type MissedQuizTopic,
 } from './server/gemini.ts';
 import {
   CHUNK_OVERLAP,
@@ -57,6 +67,7 @@ import {
 import {
   deleteDocumentVectors,
   queryHybridTopChunks,
+  queryHybridTopChunksAcrossAllDocuments,
   saveDocumentWithVectors,
 } from './server/vectorStore.ts';
 
@@ -67,7 +78,7 @@ const UPLOAD_TEMP_DIR = path.resolve(process.cwd(), 'data', 'uploads');
 fs.mkdirSync(UPLOAD_TEMP_DIR, { recursive: true });
 
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '10mb' }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -234,6 +245,23 @@ function cleanupExpiredUploadSessions(): void {
       fs.promises.unlink(session.tempPath).catch(() => undefined);
     }
   }
+}
+
+function sampleChunksEvenly(
+  allChunks: Array<{ page_number: number; content: string }>,
+  maxSample: number
+): Array<{ pageNumber: number; content: string }> {
+  if (allChunks.length <= maxSample) {
+    return allChunks.map((c) => ({ pageNumber: c.page_number, content: c.content }));
+  }
+  const sampled: Array<{ pageNumber: number; content: string }> = [];
+  const step = (allChunks.length - 1) / (maxSample - 1);
+  for (let i = 0; i < maxSample; i++) {
+    const idx = Math.round(i * step);
+    const c = allChunks[idx];
+    if (c) sampled.push({ pageNumber: c.page_number, content: c.content });
+  }
+  return sampled;
 }
 
 async function processExtractionAndSave(params: {
@@ -460,6 +488,61 @@ app.post(
   }
 );
 
+app.post('/api/documents/ocr-page', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const rateStatus = checkRateLimit(userId, 'upload');
+    if (!rateStatus.allowed) {
+      res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
+      res.status(429).json({
+        error: rateStatus.message,
+        usage: getUserUsageSummary(userId),
+      });
+      return;
+    }
+
+    const pageNumber = Number(req.body?.pageNumber);
+    const totalPages = Number(req.body?.totalPages);
+    const mimeTypeRaw = sanitizeSingleLine(req.body?.mimeType, 40).toLowerCase();
+    const imageBase64 = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64 : '';
+
+    if (!Number.isInteger(pageNumber) || pageNumber < 1 || pageNumber > 500) {
+      res.status(400).json({ error: 'Invalid OCR page number.' });
+      return;
+    }
+    if (!Number.isInteger(totalPages) || totalPages < pageNumber || totalPages > 500) {
+      res.status(400).json({ error: 'Invalid OCR total page count.' });
+      return;
+    }
+    if (
+      mimeTypeRaw !== 'image/jpeg' &&
+      mimeTypeRaw !== 'image/png' &&
+      mimeTypeRaw !== 'image/webp'
+    ) {
+      res.status(400).json({ error: 'Unsupported image format for OCR.' });
+      return;
+    }
+    if (!imageBase64 || imageBase64.length > 8 * 1024 * 1024) {
+      res.status(400).json({ error: 'OCR page image payload is missing or too large.' });
+      return;
+    }
+
+    const result = await ocrPdfPageImageWithGemini({
+      imageBase64,
+      mimeType: mimeTypeRaw,
+      pageNumber,
+      totalPages,
+    });
+    const cleanText = sanitizeTextInput(result.text, 40_000, true);
+    res.json({ pageNumber, text: cleanText });
+  } catch (err) {
+    const msg = formatErrorMessage(err);
+    console.error('[Upload/OCR] Page OCR failed:', msg);
+    const status = msg.includes('429') || msg.includes('rate limit') ? 429 : 502;
+    res.status(status).json({ error: msg });
+  }
+});
+
 app.post('/api/documents/upload/complete', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const userId = req.user!.id;
   const uploadId = sanitizeSingleLine(req.body?.uploadId, 128);
@@ -500,7 +583,45 @@ app.post('/api/documents/upload/complete', requireAuth, async (req: Authenticate
       return;
     }
 
-    const extraction = await extractDocumentPagesWithStats(buffer, session.fileType);
+    let extraction = await extractDocumentPagesWithStats(buffer, session.fileType);
+
+    const incomingOcrPages = Array.isArray(req.body?.ocrPages) ? req.body.ocrPages : [];
+    const cleanOcrPages = incomingOcrPages
+      .filter(
+        (p: unknown): p is { pageNumber: number; text: string } =>
+          typeof p === 'object' &&
+          p !== null &&
+          typeof (p as { pageNumber?: unknown }).pageNumber === 'number' &&
+          Number.isInteger((p as { pageNumber: number }).pageNumber) &&
+          (p as { pageNumber: number }).pageNumber >= 1 &&
+          typeof (p as { text?: unknown }).text === 'string'
+      )
+      .map((p: { pageNumber: number; text: string }) => ({
+        pageNumber: p.pageNumber,
+        text: sanitizeTextInput(p.text, 40_000, true),
+      }))
+      .filter((p: { pageNumber: number; text: string }) => p.text.length > 0);
+
+    if (session.fileType === 'pdf' && extraction.pages.length === 0) {
+      if (cleanOcrPages.length > 0) {
+        extraction = {
+          totalPages: Math.max(
+            extraction.totalPages,
+            ...cleanOcrPages.map((p: { pageNumber: number }) => p.pageNumber)
+          ),
+          pages: cleanOcrPages,
+        };
+      } else {
+        const fallbackOcrPages = await ocrPdfBufferWithGemini(buffer);
+        if (fallbackOcrPages.length > 0) {
+          extraction = {
+            totalPages: Math.max(extraction.totalPages, ...fallbackOcrPages.map((p) => p.pageNumber)),
+            pages: fallbackOcrPages,
+          };
+        }
+      }
+    }
+
     const createdDoc = await processExtractionAndSave({
       userId,
       filename: session.filename,
@@ -524,12 +645,16 @@ app.post('/api/documents/upload/complete', requireAuth, async (req: Authenticate
       'statusCode' in err &&
       typeof (err as { statusCode?: unknown }).statusCode === 'number'
         ? (err as { statusCode: number }).statusCode
-        : msg.includes('password-protected') ||
-            msg.includes('corrupted') ||
-            msg.includes('not a valid') ||
-            msg.includes('valid UTF-8')
-          ? 400
-          : 500;
+        : msg.includes('429') ||
+            msg.toLowerCase().includes('rate limit') ||
+            msg.toLowerCase().includes('quota')
+          ? 429
+          : msg.includes('password-protected') ||
+              msg.includes('corrupted') ||
+              msg.includes('not a valid') ||
+              msg.includes('valid UTF-8')
+            ? 400
+            : 500;
     res.status(statusCode).json({ error: msg });
   } finally {
     await fs.promises.unlink(session.tempPath).catch(() => undefined);
@@ -589,7 +714,16 @@ app.post(
         return;
       }
 
-      const extraction = await extractDocumentPagesWithStats(file.buffer, fileType);
+      let extraction = await extractDocumentPagesWithStats(file.buffer, fileType);
+      if (fileType === 'pdf' && extraction.pages.length === 0) {
+        const ocrPages = await ocrPdfBufferWithGemini(file.buffer);
+        if (ocrPages.length > 0) {
+          extraction = {
+            totalPages: Math.max(extraction.totalPages, ...ocrPages.map((p) => p.pageNumber)),
+            pages: ocrPages,
+          };
+        }
+      }
       // Release raw upload buffer reference prior to embedding and DB persistence
       file.buffer = Buffer.alloc(0);
 
@@ -616,12 +750,16 @@ app.post(
         'statusCode' in err &&
         typeof (err as { statusCode?: unknown }).statusCode === 'number'
           ? (err as { statusCode: number }).statusCode
-          : msg.includes('password-protected') ||
-              msg.includes('corrupted') ||
-              msg.includes('not a valid') ||
-              msg.includes('valid UTF-8')
-            ? 400
-            : 500;
+          : msg.includes('429') ||
+              msg.toLowerCase().includes('rate limit') ||
+              msg.toLowerCase().includes('quota')
+            ? 429
+            : msg.includes('password-protected') ||
+                msg.includes('corrupted') ||
+                msg.includes('not a valid') ||
+                msg.includes('valid UTF-8')
+              ? 400
+              : 500;
       res.status(statusCode).json({ error: msg });
     }
   }
@@ -702,16 +840,192 @@ app.delete('/api/documents/:id', requireAuth, async (req: AuthenticatedRequest, 
   }
 });
 
+// ---------- Document Summary & Flashcard Generation Routes ----------
+
+app.get('/api/documents/:id/summary', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const docId = String(req.params.id);
+  if (!isSafeId(docId)) {
+    res.status(400).json({ error: 'Invalid document identifier.' });
+    return;
+  }
+
+  const doc = db
+    .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
+    .get(docId, req.user!.id) as { id: string; title: string } | undefined;
+
+  if (!doc) {
+    res.status(404).json({ error: 'Document not found.' });
+    return;
+  }
+
+  const row = db
+    .prepare(
+      `SELECT document_id, user_id, document_title, summary, key_points_json, created_at, updated_at
+       FROM document_summaries
+       WHERE user_id = ? AND document_id = ?`
+    )
+    .get(req.user!.id, docId) as DocumentSummaryRow | undefined;
+
+  if (!row) {
+    res.json({ summary: null });
+    return;
+  }
+
+  res.json({
+    summary: {
+      documentId: row.document_id,
+      documentTitle: row.document_title,
+      summary: row.summary,
+      keyPoints: JSON.parse(row.key_points_json) as string[],
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    },
+  });
+});
+
+app.post('/api/documents/:id/summary', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const docId = String(req.params.id);
+    if (!isSafeId(docId)) {
+      res.status(400).json({ error: 'Invalid document identifier.' });
+      return;
+    }
+
+    const userId = req.user!.id;
+    const doc = db
+      .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
+      .get(docId, userId) as { id: string; title: string } | undefined;
+
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+
+    const allChunks = db
+      .prepare(
+        `SELECT page_number, content
+         FROM document_chunks
+         WHERE user_id = ? AND document_id = ?
+         ORDER BY chunk_index ASC`
+      )
+      .all(userId, docId) as Array<{ page_number: number; content: string }>;
+
+    if (allChunks.length === 0) {
+      res.status(400).json({ error: 'Document has no indexed text chunks to summarize.' });
+      return;
+    }
+
+    const sampled = sampleChunksEvenly(allChunks, 24);
+    const generated = await generateDocumentSummary({
+      documentTitle: doc.title,
+      contextChunks: sampled,
+    });
+
+    const now = new Date().toISOString();
+    const existing = db
+      .prepare('SELECT created_at FROM document_summaries WHERE user_id = ? AND document_id = ?')
+      .get(userId, docId) as { created_at: string } | undefined;
+
+    const createdAt = existing?.created_at ?? now;
+
+    db.prepare(
+      `INSERT INTO document_summaries (document_id, user_id, document_title, summary, key_points_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, document_id) DO UPDATE SET
+         document_title = excluded.document_title,
+         summary = excluded.summary,
+         key_points_json = excluded.key_points_json,
+         updated_at = excluded.updated_at`
+    ).run(docId, userId, doc.title, generated.summary, JSON.stringify(generated.keyPoints), createdAt, now);
+
+    res.json({
+      summary: {
+        documentId: docId,
+        documentTitle: doc.title,
+        summary: generated.summary,
+        keyPoints: generated.keyPoints,
+        createdAt,
+        updatedAt: now,
+      },
+    });
+  } catch (err) {
+    const msg = formatErrorMessage(err);
+    console.error('[Summary] Generation failed:', msg);
+    const status = msg.includes('429') || msg.includes('rate limit') ? 429 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/flashcards/generate', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const documentId = sanitizeSingleLine(req.body?.documentId, 128);
+    const requestedCount = Number(req.body?.count);
+    const count =
+      Number.isInteger(requestedCount) && requestedCount >= 5 && requestedCount <= 15
+        ? requestedCount
+        : 10;
+
+    if (!documentId || !isSafeId(documentId)) {
+      res.status(400).json({ error: 'Please select a valid document before generating flashcards.' });
+      return;
+    }
+
+    const doc = db
+      .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
+      .get(documentId, userId) as { id: string; title: string } | undefined;
+
+    if (!doc) {
+      res.status(404).json({ error: 'Selected document not found.' });
+      return;
+    }
+
+    const allChunks = db
+      .prepare(
+        `SELECT page_number, content
+         FROM document_chunks
+         WHERE user_id = ? AND document_id = ?
+         ORDER BY chunk_index ASC`
+      )
+      .all(userId, documentId) as Array<{ page_number: number; content: string }>;
+
+    if (allChunks.length === 0) {
+      res.status(400).json({ error: 'Document has no indexed text chunks.' });
+      return;
+    }
+
+    const sampled = sampleChunksEvenly(allChunks, 20);
+    const cards = await generateFlashcardsFromContext({
+      documentTitle: doc.title,
+      contextChunks: sampled,
+      count,
+    });
+
+    res.json({
+      documentId: doc.id,
+      documentTitle: doc.title,
+      cards,
+    });
+  } catch (err) {
+    const msg = formatErrorMessage(err);
+    console.error('[Flashcards] Generation failed:', msg);
+    const status = msg.includes('429') || msg.includes('rate limit') ? 429 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
 // ---------- Chat Routes ----------
 
 app.get('/api/chats', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const sessions = db
     .prepare(
-      `SELECT cs.id, cs.user_id, cs.document_id, cs.title, cs.created_at, cs.updated_at,
-              d.title AS document_title,
+      `SELECT cs.id, cs.user_id,
+              COALESCE(cs.document_id, 'all_documents') AS document_id,
+              cs.search_all, cs.title, cs.created_at, cs.updated_at,
+              COALESCE(d.title, 'All Documents') AS document_title,
               (SELECT COUNT(*) FROM chat_messages cm WHERE cm.session_id = cs.id) AS message_count
        FROM chat_sessions cs
-       JOIN documents d ON d.id = cs.document_id
+       LEFT JOIN documents d ON d.id = cs.document_id
        WHERE cs.user_id = ?
        ORDER BY cs.updated_at DESC`
     )
@@ -729,10 +1043,12 @@ app.get('/api/chats/:sessionId', requireAuth, (req: AuthenticatedRequest, res: R
 
   const session = db
     .prepare(
-      `SELECT cs.id, cs.user_id, cs.document_id, cs.title, cs.created_at, cs.updated_at,
-              d.title AS document_title
+      `SELECT cs.id, cs.user_id,
+              COALESCE(cs.document_id, 'all_documents') AS document_id,
+              cs.search_all, cs.title, cs.created_at, cs.updated_at,
+              COALESCE(d.title, 'All Documents') AS document_title
        FROM chat_sessions cs
-       JOIN documents d ON d.id = cs.document_id
+       LEFT JOIN documents d ON d.id = cs.document_id
        WHERE cs.id = ? AND cs.user_id = ?`
     )
     .get(sessionId, req.user!.id) as (ChatSessionRow & { document_title: string }) | undefined;
@@ -784,12 +1100,18 @@ app.delete('/api/chats/:sessionId', requireAuth, (req: AuthenticatedRequest, res
 
 app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const userId = req.user!.id;
+  const searchAll = req.body?.searchAll === true || req.body?.documentId === 'all_documents';
   const documentId = sanitizeSingleLine(req.body?.documentId, 128);
   const incomingSessionIdRaw = sanitizeSingleLine(req.body?.sessionId, 128);
   const incomingSessionId = incomingSessionIdRaw || null;
   const question = sanitizeTextInput(req.body?.question, 4000);
 
-  if (!documentId || !isSafeId(documentId) || !question) {
+  if (!question) {
+    res.status(400).json({ error: 'A question is required.' });
+    return;
+  }
+
+  if (!searchAll && (!documentId || !isSafeId(documentId))) {
     res.status(400).json({ error: 'Valid document and question are required.' });
     return;
   }
@@ -810,13 +1132,25 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
     return;
   }
 
-  const doc = db
-    .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
-    .get(documentId, userId) as { id: string; title: string } | undefined;
+  let docTitleForRewrite = 'All uploaded study documents';
+  if (searchAll) {
+    const countRow = db
+      .prepare('SELECT COUNT(*) AS cnt FROM documents WHERE user_id = ?')
+      .get(userId) as { cnt: number };
+    if (!countRow || countRow.cnt === 0) {
+      res.status(404).json({ error: 'Upload at least one document before searching all documents.' });
+      return;
+    }
+  } else {
+    const doc = db
+      .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
+      .get(documentId, userId) as { id: string; title: string } | undefined;
 
-  if (!doc) {
-    res.status(404).json({ error: 'Selected document not found.' });
-    return;
+    if (!doc) {
+      res.status(404).json({ error: 'Selected document not found.' });
+      return;
+    }
+    docTitleForRewrite = doc.title;
   }
 
   let sessionId = incomingSessionId;
@@ -824,11 +1158,15 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
 
   if (sessionId) {
     const existingSession = db
-      .prepare('SELECT id, document_id FROM chat_sessions WHERE id = ? AND user_id = ?')
-      .get(sessionId, userId) as { id: string; document_id: string } | undefined;
+      .prepare('SELECT id, document_id, search_all FROM chat_sessions WHERE id = ? AND user_id = ?')
+      .get(sessionId, userId) as { id: string; document_id: string | null; search_all: number } | undefined;
 
-    if (!existingSession || existingSession.document_id !== documentId) {
-      res.status(404).json({ error: 'Chat session not found for this document.' });
+    const scopeMatches = searchAll
+      ? existingSession?.search_all === 1
+      : existingSession?.search_all === 0 && existingSession?.document_id === documentId;
+
+    if (!existingSession || !scopeMatches) {
+      res.status(404).json({ error: 'Chat session not found for this selection.' });
       return;
     }
   } else {
@@ -836,9 +1174,9 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
     const sessionTitle =
       question.length > 56 ? `${question.slice(0, 56).trim()}...` : question;
     db.prepare(
-      `INSERT INTO chat_sessions (id, user_id, document_id, title, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).run(sessionId, userId, documentId, sessionTitle, now, now);
+      `INSERT INTO chat_sessions (id, user_id, document_id, search_all, title, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(sessionId, userId, searchAll ? null : documentId, searchAll ? 1 : 0, sessionTitle, now, now);
   }
 
   const dbPriorMessages = db
@@ -896,20 +1234,16 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
     const standaloneQuery = await rewriteFollowUpQuery({
       question,
       history: last6History,
-      documentTitle: doc.title,
+      documentTitle: docTitleForRewrite,
     });
 
     // 2. Embed standalone search query
     const queryEmbedding = await embedQuery(standaloneQuery);
 
     // 3. Hybrid search (vector cosine similarity + BM25 keyword matching) -> top 10 chunks
-    const hybridCandidates = await queryHybridTopChunks(
-      userId,
-      documentId,
-      standaloneQuery,
-      queryEmbedding,
-      10
-    );
+    const hybridCandidates = searchAll
+      ? await queryHybridTopChunksAcrossAllDocuments(userId, standaloneQuery, queryEmbedding, 10)
+      : await queryHybridTopChunks(userId, documentId, standaloneQuery, queryEmbedding, 10);
 
     // 4. Rerank top 10 chunks with Gemini -> select best 4 for grounded answering
     const topChunks = await rerankChunksWithGemini({
@@ -926,6 +1260,9 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
         chunk.content.length > 220
           ? `${chunk.content.slice(0, 220).trim()}...`
           : chunk.content,
+      documentId: chunk.documentId,
+      documentTitle: chunk.documentTitle,
+      filename: chunk.filename,
     }));
 
     sendEvent('meta', {
@@ -939,6 +1276,7 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
       question,
       chunks: topChunks,
       history: last6History,
+      multiDocument: searchAll,
     });
 
     let fullAnswer = '';
@@ -951,7 +1289,9 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
     }
 
     if (!fullAnswer.trim()) {
-      fullAnswer = "I couldn't find the answer to that in this document.";
+      fullAnswer = searchAll
+        ? "I couldn't find the answer to that in your uploaded documents."
+        : "I couldn't find the answer to that in this document.";
       sendEvent('delta', { text: fullAnswer });
     }
 
@@ -1011,6 +1351,9 @@ function serializeQuizRow(row: QuizRow) {
     document_id: row.document_id,
     document_title: row.document_title,
     difficulty: row.difficulty,
+    quiz_mode: (row.quiz_mode === 'weak_areas' ? 'weak_areas' : 'standard') as
+      | 'standard'
+      | 'weak_areas',
     question_count: row.question_count,
     questions,
     answers: row.answers_json ? (JSON.parse(row.answers_json) as string[]) : null,
@@ -1023,7 +1366,7 @@ function serializeQuizRow(row: QuizRow) {
 app.get('/api/quizzes', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   const rows = db
     .prepare(
-      `SELECT id, user_id, document_id, document_title, difficulty, question_count,
+      `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
               questions_json, answers_json, score, completed_at, created_at
        FROM quizzes
        WHERE user_id = ?
@@ -1043,7 +1386,7 @@ app.get('/api/quizzes/:id', requireAuth, (req: AuthenticatedRequest, res: Respon
 
   const row = db
     .prepare(
-      `SELECT id, user_id, document_id, document_title, difficulty, question_count,
+      `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
               questions_json, answers_json, score, completed_at, created_at
        FROM quizzes
        WHERE id = ? AND user_id = ?`
@@ -1180,8 +1523,8 @@ app.post('/api/quizzes/generate', requireAuth, async (req: AuthenticatedRequest,
     const createdAt = new Date().toISOString();
 
     db.prepare(
-      `INSERT INTO quizzes (id, user_id, document_id, document_title, difficulty, question_count, questions_json, answers_json, score, completed_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?)`
+      `INSERT INTO quizzes (id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'standard', ?, ?, NULL, NULL, NULL, ?)`
     ).run(
       quizId,
       userId,
@@ -1195,7 +1538,7 @@ app.post('/api/quizzes/generate', requireAuth, async (req: AuthenticatedRequest,
 
     const createdRow = db
       .prepare(
-        `SELECT id, user_id, document_id, document_title, difficulty, question_count,
+        `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
                 questions_json, answers_json, score, completed_at, created_at
          FROM quizzes WHERE id = ?`
       )
@@ -1237,6 +1580,252 @@ app.post('/api/quizzes/generate', requireAuth, async (req: AuthenticatedRequest,
   }
 });
 
+app.post('/api/quizzes/weak-areas', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const userId = req.user!.id;
+  const documentId = sanitizeSingleLine(req.body?.documentId, 128);
+  const rawNumQuestions = req.body?.numQuestions;
+  const parsedNumQuestions =
+    rawNumQuestions === undefined || rawNumQuestions === null || rawNumQuestions === ''
+      ? 5
+      : Number(rawNumQuestions);
+
+  if (
+    !Number.isInteger(parsedNumQuestions) ||
+    !ALLOWED_QUIZ_QUESTION_COUNTS.includes(parsedNumQuestions as AllowedQuizQuestionCount)
+  ) {
+    res.status(400).json({ error: 'Number of questions must be 5, 10, 15, or 20.' });
+    return;
+  }
+
+  const numQuestions = parsedNumQuestions as AllowedQuizQuestionCount;
+  const rawDifficulty = req.body?.difficulty;
+  const difficulty: 'easy' | 'medium' | 'hard' =
+    rawDifficulty === 'easy' || rawDifficulty === 'hard' ? rawDifficulty : 'medium';
+
+  if (!documentId || !isSafeId(documentId)) {
+    res.status(400).json({ error: 'Please select a valid document before practicing weak areas.' });
+    return;
+  }
+
+  if (activeQuizGenerations.has(userId)) {
+    res.status(409).json({
+      error: 'A quiz is already being generated. Please wait for it to finish.',
+    });
+    return;
+  }
+
+  activeQuizGenerations.add(userId);
+  const wantsStream =
+    Boolean(req.headers.accept?.includes('text/event-stream')) || req.body?.stream === true;
+  let streamOpened = false;
+
+  try {
+    const doc = db
+      .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
+      .get(documentId, userId) as { id: string; title: string } | undefined;
+
+    if (!doc) {
+      res.status(404).json({ error: 'Selected document not found.' });
+      return;
+    }
+
+    const missedItems: MissedQuizTopic[] = [];
+    const seenMissedQuestions = new Set<string>();
+
+    const incomingMissed = Array.isArray(req.body?.missedQuestions)
+      ? req.body.missedQuestions
+      : [];
+    for (const raw of incomingMissed) {
+      if (typeof raw !== 'object' || raw === null) continue;
+      const q = sanitizeTextInput((raw as { question?: unknown }).question, 600);
+      const correct = sanitizeTextInput((raw as { correctAnswer?: unknown }).correctAnswer, 400);
+      const userAns = sanitizeTextInput((raw as { userAnswer?: unknown }).userAnswer, 400);
+      const exp = sanitizeTextInput((raw as { explanation?: unknown }).explanation, 600);
+      const pg = Number((raw as { sourcePage?: unknown }).sourcePage);
+      if (!q || !correct) continue;
+      const key = q.toLowerCase();
+      if (seenMissedQuestions.has(key)) continue;
+      seenMissedQuestions.add(key);
+      missedItems.push({
+        question: q,
+        correctAnswer: correct,
+        userAnswer: userAns,
+        explanation: exp || undefined,
+        sourcePage: Number.isInteger(pg) && pg >= 1 ? pg : undefined,
+      });
+    }
+
+    if (missedItems.length < 12) {
+      const completedQuizRows = db
+        .prepare(
+          `SELECT questions_json, answers_json
+           FROM quizzes
+           WHERE user_id = ? AND document_id = ? AND completed_at IS NOT NULL AND answers_json IS NOT NULL
+           ORDER BY completed_at DESC
+           LIMIT 15`
+        )
+        .all(userId, documentId) as Array<{ questions_json: string; answers_json: string }>;
+
+      for (const qRow of completedQuizRows) {
+        const qs = JSON.parse(qRow.questions_json) as GeneratedQuizQuestion[];
+        const ans = JSON.parse(qRow.answers_json) as string[];
+        for (let i = 0; i < qs.length; i++) {
+          const item = qs[i];
+          const userAnswer = typeof ans[i] === 'string' ? ans[i] : '';
+          if (item && userAnswer !== item.correctAnswer) {
+            const key = item.question.trim().toLowerCase();
+            if (seenMissedQuestions.has(key)) continue;
+            seenMissedQuestions.add(key);
+            missedItems.push({
+              question: item.question,
+              correctAnswer: item.correctAnswer,
+              userAnswer,
+              explanation: item.explanation,
+              sourcePage: item.sourcePage,
+            });
+            if (missedItems.length >= 12) break;
+          }
+        }
+        if (missedItems.length >= 12) break;
+      }
+    }
+
+    if (missedItems.length === 0) {
+      res.status(400).json({
+        error: 'No missed quiz questions found for this document yet. Complete a quiz first to practice weak areas.',
+      });
+      return;
+    }
+
+    const topicQuery = missedItems
+      .map((m) => `${m.question} ${m.correctAnswer}`)
+      .join(' ')
+      .slice(0, 1500);
+    const queryEmbedding = await embedQuery(topicQuery);
+    const hybridChunks = await queryHybridTopChunks(userId, documentId, topicQuery, queryEmbedding, 12);
+
+    const citedPages = Array.from(
+      new Set(
+        missedItems
+          .map((m) => m.sourcePage)
+          .filter((p): p is number => typeof p === 'number' && Number.isInteger(p) && p >= 1)
+      )
+    ).slice(0, 8);
+
+    const chunkMap = new Map<string, { pageNumber: number; content: string }>();
+    for (const c of hybridChunks) {
+      chunkMap.set(`${c.pageNumber}:${c.chunkIndex}`, {
+        pageNumber: c.pageNumber,
+        content: c.content,
+      });
+    }
+    if (citedPages.length > 0) {
+      const placeholders = citedPages.map(() => '?').join(',');
+      const pageRows = db
+        .prepare(
+          `SELECT page_number, chunk_index, content
+           FROM document_chunks
+           WHERE user_id = ? AND document_id = ? AND page_number IN (${placeholders})
+           ORDER BY page_number ASC, chunk_index ASC
+           LIMIT 12`
+        )
+        .all(userId, documentId, ...citedPages) as Array<{
+        page_number: number;
+        chunk_index: number;
+        content: string;
+      }>;
+      for (const row of pageRows) {
+        const key = `${row.page_number}:${row.chunk_index}`;
+        if (!chunkMap.has(key)) {
+          chunkMap.set(key, { pageNumber: row.page_number, content: row.content });
+        }
+      }
+    }
+
+    const contextChunks = Array.from(chunkMap.values()).slice(0, 18);
+    if (contextChunks.length === 0) {
+      res.status(400).json({ error: 'Document has no indexed text chunks.' });
+      return;
+    }
+
+    const sendEvent = (event: string, data: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+
+    if (wantsStream) {
+      streamOpened = true;
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+    }
+
+    const questions = await generateWeakAreaQuizFromContext({
+      documentTitle: doc.title,
+      missedItems,
+      contextChunks,
+      numQuestions,
+      difficulty,
+      onStatus: wantsStream ? (evt) => sendEvent('status', evt) : undefined,
+    });
+
+    const quizId = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO quizzes (id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at)
+       VALUES (?, ?, ?, ?, ?, 'weak_areas', ?, ?, NULL, NULL, NULL, ?)`
+    ).run(
+      quizId,
+      userId,
+      documentId,
+      doc.title,
+      difficulty,
+      questions.length,
+      JSON.stringify(questions),
+      createdAt
+    );
+
+    const createdRow = db
+      .prepare(
+        `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
+                questions_json, answers_json, score, completed_at, created_at
+         FROM quizzes WHERE id = ?`
+      )
+      .get(quizId) as QuizRow;
+
+    const serialized = serializeQuizRow(createdRow);
+    if (streamOpened) {
+      sendEvent('done', { quiz: serialized });
+      res.end();
+    } else {
+      res.status(201).json({ quiz: serialized });
+    }
+  } catch (err) {
+    const status =
+      err instanceof QuizGenerationError
+        ? err.statusCode
+        : err instanceof Error && (err.message.includes('timed out') || err.message.includes('AbortError'))
+          ? 504
+          : err instanceof Error && (err.message.includes('503') || err.message.includes('UNAVAILABLE'))
+            ? 503
+            : 500;
+    const message = formatErrorMessage(err);
+    console.error(`[Quiz/WeakAreas] Generation error (status=${status}): ${message}`);
+    if (streamOpened) {
+      if (!res.writableEnded) {
+        res.write(`event: error\ndata: ${JSON.stringify({ error: message, statusCode: status })}\n\n`);
+        res.end();
+      }
+    } else {
+      res.status(status).json({ error: message });
+    }
+  } finally {
+    activeQuizGenerations.delete(userId);
+  }
+});
+
 app.post('/api/quizzes/:id/submit', requireAuth, (req: AuthenticatedRequest, res: Response) => {
   try {
     const quizId = String(req.params.id);
@@ -1247,7 +1836,7 @@ app.post('/api/quizzes/:id/submit', requireAuth, (req: AuthenticatedRequest, res
 
     const row = db
       .prepare(
-        `SELECT id, user_id, document_id, document_title, difficulty, question_count,
+        `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
                 questions_json, answers_json, score, completed_at, created_at
          FROM quizzes WHERE id = ? AND user_id = ?`
       )
@@ -1279,7 +1868,7 @@ app.post('/api/quizzes/:id/submit', requireAuth, (req: AuthenticatedRequest, res
 
     const updated = db
       .prepare(
-        `SELECT id, user_id, document_id, document_title, difficulty, question_count,
+        `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
                 questions_json, answers_json, score, completed_at, created_at
          FROM quizzes WHERE id = ?`
       )
@@ -1325,11 +1914,13 @@ app.get('/api/history/overview', requireAuth, (req: AuthenticatedRequest, res: R
 
   const chats = db
     .prepare(
-      `SELECT cs.id, cs.document_id, cs.title, cs.created_at, cs.updated_at,
-              d.title AS document_title,
+      `SELECT cs.id,
+              COALESCE(cs.document_id, 'all_documents') AS document_id,
+              cs.search_all, cs.title, cs.created_at, cs.updated_at,
+              COALESCE(d.title, 'All Documents') AS document_title,
               (SELECT COUNT(*) FROM chat_messages cm WHERE cm.session_id = cs.id) AS message_count
        FROM chat_sessions cs
-       JOIN documents d ON d.id = cs.document_id
+       LEFT JOIN documents d ON d.id = cs.document_id
        WHERE cs.user_id = ?
        ORDER BY cs.updated_at DESC`
     )
@@ -1337,7 +1928,7 @@ app.get('/api/history/overview', requireAuth, (req: AuthenticatedRequest, res: R
 
   const quizRows = db
     .prepare(
-      `SELECT id, user_id, document_id, document_title, difficulty, question_count,
+      `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
               questions_json, answers_json, score, completed_at, created_at
        FROM quizzes WHERE user_id = ? ORDER BY created_at DESC`
     )
@@ -1378,6 +1969,304 @@ app.get('/api/history/overview', requireAuth, (req: AuthenticatedRequest, res: R
     chats,
     quizzes,
   });
+});
+
+// ---------- RAG Evaluation Routes ----------
+
+function serializeEvaluationRunRow(row: EvaluationRunRow) {
+  return {
+    id: row.id,
+    documentId: row.document_id,
+    documentTitle: row.document_title,
+    label: row.label,
+    totalQuestions: row.total_questions,
+    correctCount: row.correct_count,
+    partlyCorrectCount: row.partly_correct_count,
+    wrongCount: row.wrong_count,
+    accuracyPercent: row.accuracy_percent,
+    results: JSON.parse(row.results_json),
+    createdAt: row.created_at,
+  };
+}
+
+app.get('/api/evaluations', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const userId = req.user!.id;
+  const documentIdFilter = sanitizeSingleLine(req.query?.documentId, 128);
+
+  if (documentIdFilter && !isSafeId(documentIdFilter)) {
+    res.status(400).json({ error: 'Invalid document identifier.' });
+    return;
+  }
+
+  const rows = (
+    documentIdFilter
+      ? db
+          .prepare(
+            `SELECT id, user_id, document_id, document_title, label, total_questions,
+                    correct_count, partly_correct_count, wrong_count, accuracy_percent,
+                    results_json, created_at
+             FROM evaluation_runs
+             WHERE user_id = ? AND document_id = ?
+             ORDER BY created_at DESC
+             LIMIT 50`
+          )
+          .all(userId, documentIdFilter)
+      : db
+          .prepare(
+            `SELECT id, user_id, document_id, document_title, label, total_questions,
+                    correct_count, partly_correct_count, wrong_count, accuracy_percent,
+                    results_json, created_at
+             FROM evaluation_runs
+             WHERE user_id = ?
+             ORDER BY created_at DESC
+             LIMIT 50`
+          )
+          .all(userId)
+  ) as EvaluationRunRow[];
+
+  res.json({ runs: rows.map(serializeEvaluationRunRow) });
+});
+
+const activeEvaluations = new Set<string>();
+
+app.post('/api/evaluations/run', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const userId = req.user!.id;
+  const documentId = sanitizeSingleLine(req.body?.documentId, 128);
+  const rawLabel = sanitizeSingleLine(req.body?.label, 100);
+
+  if (!documentId || !isSafeId(documentId)) {
+    res.status(400).json({ error: 'Please select a valid document to evaluate.' });
+    return;
+  }
+
+  const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+  if (rawItems.length === 0 || rawItems.length > 20) {
+    res.status(400).json({ error: 'Provide between 1 and 20 test questions with expected answers.' });
+    return;
+  }
+
+  const cleanItems: Array<{ question: string; expectedAnswer: string }> = [];
+  for (let i = 0; i < rawItems.length; i++) {
+    const raw = rawItems[i];
+    const question = sanitizeTextInput((raw as { question?: unknown })?.question, 1000, true);
+    const expectedAnswer = sanitizeTextInput(
+      (raw as { expectedAnswer?: unknown })?.expectedAnswer,
+      2000,
+      true
+    );
+    if (!question || !expectedAnswer) {
+      res.status(400).json({
+        error: `Row ${i + 1} must include both a test question and an expected answer.`,
+      });
+      return;
+    }
+    cleanItems.push({ question, expectedAnswer });
+  }
+
+  if (activeEvaluations.has(userId)) {
+    res.status(429).json({
+      error: 'An evaluation run is already in progress. Please wait for it to finish.',
+    });
+    return;
+  }
+
+  const doc = db
+    .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
+    .get(documentId, userId) as { id: string; title: string } | undefined;
+
+  if (!doc) {
+    res.status(404).json({ error: 'Selected document not found.' });
+    return;
+  }
+
+  const chunkCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM document_chunks WHERE user_id = ? AND document_id = ?')
+    .get(userId, documentId) as { cnt: number };
+
+  if (!chunkCountRow || chunkCountRow.cnt === 0) {
+    res.status(400).json({ error: 'Selected document has no indexed text chunks.' });
+    return;
+  }
+
+  const existingCountRow = db
+    .prepare('SELECT COUNT(*) AS cnt FROM evaluation_runs WHERE user_id = ? AND document_id = ?')
+    .get(userId, documentId) as { cnt: number };
+  const label = rawLabel || `Run v${(existingCountRow?.cnt ?? 0) + 1}`;
+
+  activeEvaluations.add(userId);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const sendEvent = (event: string, data: unknown) => {
+    if (!res.writableEnded) {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    }
+  };
+
+  try {
+    sendEvent('status', {
+      step: 'embedding',
+      current: 0,
+      total: cleanItems.length,
+      message: `Embedding ${cleanItems.length} evaluation question${cleanItems.length === 1 ? '' : 's'}...`,
+    });
+
+    const queryEmbeddings = await embedTexts(cleanItems.map((item) => item.question));
+
+    const results: Array<{
+      index: number;
+      question: string;
+      expectedAnswer: string;
+      generatedAnswer: string;
+      verdict: 'correct' | 'partly_correct' | 'wrong';
+      score: 1 | 0.5 | 0;
+      reason: string;
+      sources: Array<{
+        pageNumber: number;
+        score: number;
+        excerpt: string;
+        documentId?: string;
+        documentTitle?: string;
+        filename?: string;
+      }>;
+    }> = [];
+
+    let correctCount = 0;
+    let partlyCorrectCount = 0;
+    let wrongCount = 0;
+    let totalPoints = 0;
+
+    for (let i = 0; i < cleanItems.length; i++) {
+      const item = cleanItems[i];
+      sendEvent('status', {
+        step: 'evaluating',
+        current: i + 1,
+        total: cleanItems.length,
+        message: `Running RAG & grading question ${i + 1} of ${cleanItems.length}...`,
+      });
+
+      const hybridCandidates = await queryHybridTopChunks(
+        userId,
+        documentId,
+        item.question,
+        queryEmbeddings[i],
+        10
+      );
+
+      const topChunks = await rerankChunksWithGemini({
+        query: item.question,
+        originalQuestion: item.question,
+        chunks: hybridCandidates,
+        topN: 4,
+      });
+
+      const generatedAnswer = await generateRagAnswerOnce({
+        question: item.question,
+        chunks: topChunks,
+      });
+
+      const grade = await gradeEvaluationAnswer({
+        question: item.question,
+        expectedAnswer: item.expectedAnswer,
+        generatedAnswer,
+      });
+
+      if (grade.verdict === 'correct') correctCount++;
+      else if (grade.verdict === 'partly_correct') partlyCorrectCount++;
+      else wrongCount++;
+      totalPoints += grade.score;
+
+      const sources = topChunks.slice(0, 4).map((chunk) => ({
+        pageNumber: chunk.pageNumber,
+        score: Number(chunk.score.toFixed(3)),
+        excerpt:
+          chunk.content.length > 220
+            ? `${chunk.content.slice(0, 220).trim()}...`
+            : chunk.content,
+        documentId: chunk.documentId,
+        documentTitle: chunk.documentTitle,
+        filename: chunk.filename,
+      }));
+
+      const rowResult = {
+        index: i + 1,
+        question: item.question,
+        expectedAnswer: item.expectedAnswer,
+        generatedAnswer: generatedAnswer.slice(0, 3900),
+        verdict: grade.verdict,
+        score: grade.score,
+        reason: grade.reason,
+        sources,
+      };
+      results.push(rowResult);
+      sendEvent('item', { item: rowResult });
+    }
+
+    const accuracyPercent = Math.round((totalPoints / cleanItems.length) * 100);
+    const runId = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+
+    db.prepare(
+      `INSERT INTO evaluation_runs (
+         id, user_id, document_id, document_title, label, total_questions,
+         correct_count, partly_correct_count, wrong_count, accuracy_percent,
+         results_json, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      runId,
+      userId,
+      documentId,
+      doc.title,
+      label,
+      cleanItems.length,
+      correctCount,
+      partlyCorrectCount,
+      wrongCount,
+      accuracyPercent,
+      JSON.stringify(results),
+      createdAt
+    );
+
+    const savedRow = db
+      .prepare(
+        `SELECT id, user_id, document_id, document_title, label, total_questions,
+                correct_count, partly_correct_count, wrong_count, accuracy_percent,
+                results_json, created_at
+         FROM evaluation_runs WHERE id = ?`
+      )
+      .get(runId) as EvaluationRunRow;
+
+    sendEvent('done', { run: serializeEvaluationRunRow(savedRow) });
+    res.end();
+  } catch (err) {
+    const classified = classifyGeminiError(err);
+    console.error(`[Evaluation] Run failed (status=${classified.statusCode}): ${classified.message}`);
+    sendEvent('error', { error: classified.message });
+    res.end();
+  } finally {
+    activeEvaluations.delete(userId);
+  }
+});
+
+app.delete('/api/evaluations/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const runId = String(req.params.id);
+  if (!isSafeId(runId)) {
+    res.status(400).json({ error: 'Invalid evaluation run identifier.' });
+    return;
+  }
+
+  const result = db
+    .prepare('DELETE FROM evaluation_runs WHERE id = ? AND user_id = ?')
+    .run(runId, req.user!.id);
+
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Evaluation run not found.' });
+    return;
+  }
+
+  res.json({ ok: true });
 });
 
 // ---------- Vite / Static Serving ----------

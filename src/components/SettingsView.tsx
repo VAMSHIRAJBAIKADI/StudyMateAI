@@ -22,16 +22,19 @@ import {
   resendVerificationEmail,
   updateAccountDisplayName,
 } from '../firebase';
-import type { UsageSummary, User } from '../types';
+import type { DocumentItem, UsageSummary, User } from '../types';
+import { EvaluationPanel } from './EvaluationPanel';
 
 interface SettingsViewProps {
   user: User;
   darkMode: boolean;
   usage?: UsageSummary | null;
+  documents: DocumentItem[];
   onToggleDarkMode: (nextDark: boolean) => void;
   onUserUpdated: (user: User) => void;
   onLogout: () => Promise<void>;
   onAccountDeleted: () => void;
+  onOpenUploadModal: () => void;
   onNotify: (toast: {
     type: 'success' | 'error' | 'info';
     title: string;
@@ -43,12 +46,15 @@ export function SettingsView({
   user,
   darkMode,
   usage,
+  documents,
   onToggleDarkMode,
   onUserUpdated,
   onLogout,
   onAccountDeleted,
+  onOpenUploadModal,
   onNotify,
 }: SettingsViewProps) {
+  const [settingsSection, setSettingsSection] = useState<'general' | 'evaluation'>('general');
   const [displayName, setDisplayName] = useState(user.name);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -181,35 +187,76 @@ export function SettingsView({
   };
 
   return (
-    <div className="p-4 sm:p-8 max-w-3xl mx-auto space-y-6">
-      <div>
-        <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
-          Settings
-        </h2>
-        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-          Customize your workspace appearance and manage your account.
-        </p>
+    <div
+      className={`p-4 sm:p-8 mx-auto space-y-6 ${
+        settingsSection === 'evaluation' ? 'max-w-5xl' : 'max-w-3xl'
+      }`}
+    >
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
+            Settings
+          </h2>
+          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            {settingsSection === 'evaluation'
+              ? 'Benchmark RAG accuracy across 20 test questions and compare saved runs.'
+              : 'Customize your workspace appearance and manage your account.'}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg self-start sm:self-auto shrink-0">
+          <button
+            type="button"
+            onClick={() => setSettingsSection('general')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              settingsSection === 'general'
+                ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            General
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsSection('evaluation')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+              settingsSection === 'evaluation'
+                ? 'bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 shadow-xs'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+          >
+            Evaluation
+          </button>
+        </div>
       </div>
 
-      {error && (
-        <div
-          role="alert"
-          className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-sm text-red-800 dark:text-red-200"
-        >
-          <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
-          <span>{error}</span>
-        </div>
-      )}
+      {settingsSection === 'evaluation' ? (
+        <EvaluationPanel
+          documents={documents}
+          onOpenUploadModal={onOpenUploadModal}
+          onNotify={onNotify}
+        />
+      ) : (
+        <>
+          {error && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-sm text-red-800 dark:text-red-200"
+            >
+              <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
 
-      {statusMessage && (
-        <div
-          role="status"
-          className="flex items-start gap-2.5 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-200"
-        >
-          <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
-          <span>{statusMessage}</span>
-        </div>
-      )}
+          {statusMessage && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-200"
+            >
+              <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
+              <span>{statusMessage}</span>
+            </div>
+          )}
 
       {/* Appearance Section */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs space-y-4">
@@ -551,6 +598,8 @@ export function SettingsView({
           )}
         </div>
       </section>
+        </>
+      )}
     </div>
   );
 }

@@ -77,7 +77,7 @@
     },
     "DocumentChatSession": {
       "title": "DocumentChatSession",
-      "description": "Per-document chat metadata owned strictly by a single authenticated user.",
+      "description": "Per-document or all-documents chat metadata owned strictly by a single authenticated user.",
       "type": "object",
       "properties": {
         "userId": {
@@ -127,7 +127,7 @@
     },
     "DocumentChatMessage": {
       "title": "DocumentChatMessage",
-      "description": "Individual message inside a user's document chat thread with optional cited source excerpts.",
+      "description": "Individual message inside a user's document chat thread with cited source excerpts (including optional documentId/documentTitle/filename for multi-document chat).",
       "type": "object",
       "properties": {
         "id": {
@@ -181,6 +181,307 @@
         "sources",
         "createdAt"
       ]
+    },
+    "DocumentSummary": {
+      "title": "DocumentSummary",
+      "description": "AI-generated document summary and key points saved per user.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 15000
+        },
+        "keyPoints": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "documentId",
+        "documentTitle",
+        "summary",
+        "keyPoints",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserFlashcard": {
+      "title": "UserFlashcard",
+      "description": "Study flashcard with spaced-repetition state owned strictly by a single user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "front": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "back": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 5000
+        },
+        "sourcePage": {
+          "type": "integer"
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["generated", "custom", "quiz"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["learning", "mastered"]
+        },
+        "lastRating": {
+          "type": "string",
+          "enum": ["none", "again", "good", "easy"]
+        },
+        "easeFactor": {
+          "type": "number"
+        },
+        "intervalDays": {
+          "type": "number"
+        },
+        "repetitions": {
+          "type": "integer"
+        },
+        "nextReviewAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "documentId",
+        "documentTitle",
+        "front",
+        "back",
+        "sourcePage",
+        "sourceType",
+        "status",
+        "lastRating",
+        "easeFactor",
+        "intervalDays",
+        "repetitions",
+        "nextReviewAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserQuizResult": {
+      "title": "UserQuizResult",
+      "description": "Completed quiz result including missed questions/weak topics saved per user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": ["easy", "medium", "hard"]
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["standard", "weak_areas"]
+        },
+        "questionCount": {
+          "type": "integer"
+        },
+        "score": {
+          "type": "integer"
+        },
+        "questions": {
+          "type": "array"
+        },
+        "answers": {
+          "type": "array"
+        },
+        "weakTopics": {
+          "type": "array"
+        },
+        "completedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "documentId",
+        "documentTitle",
+        "difficulty",
+        "mode",
+        "questionCount",
+        "score",
+        "questions",
+        "answers",
+        "weakTopics",
+        "completedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "EvaluationRun": {
+      "title": "EvaluationRun",
+      "description": "RAG evaluation run results and per-question Gemini grading stored per user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "totalQuestions": {
+          "type": "integer"
+        },
+        "correctCount": {
+          "type": "integer"
+        },
+        "partlyCorrectCount": {
+          "type": "integer"
+        },
+        "wrongCount": {
+          "type": "integer"
+        },
+        "accuracyPercent": {
+          "type": "integer"
+        },
+        "results": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "documentId",
+        "documentTitle",
+        "label",
+        "totalQuestions",
+        "correctCount",
+        "partlyCorrectCount",
+        "wrongCount",
+        "accuracyPercent",
+        "results",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -200,13 +501,37 @@
       "schema": {
         "$ref": "#/entities/DocumentChatSession"
       },
-      "description": "Per-document chat session state saved per user."
+      "description": "Per-document or all-documents chat session state saved per user."
     },
     "/users/{userId}/chats/{documentId}/messages/{messageId}": {
       "schema": {
         "$ref": "#/entities/DocumentChatMessage"
       },
-      "description": "Per-document chat messages saved per user with citations."
+      "description": "Chat messages saved per user with single- or multi-document citations."
+    },
+    "/users/{userId}/summaries/{documentId}": {
+      "schema": {
+        "$ref": "#/entities/DocumentSummary"
+      },
+      "description": "Document summaries and key points saved per user."
+    },
+    "/users/{userId}/flashcards/{cardId}": {
+      "schema": {
+        "$ref": "#/entities/UserFlashcard"
+      },
+      "description": "Flashcards and spaced-repetition progress saved per user."
+    },
+    "/users/{userId}/quizzes/{quizId}": {
+      "schema": {
+        "$ref": "#/entities/UserQuizResult"
+      },
+      "description": "Completed quiz results and weak topics saved per user."
+    },
+    "/users/{userId}/evaluations/{runId}": {
+      "schema": {
+        "$ref": "#/entities/EvaluationRun"
+      },
+      "description": "Saved RAG evaluation runs for version comparison per user."
     }
   }
 }
