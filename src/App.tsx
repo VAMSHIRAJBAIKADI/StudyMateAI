@@ -204,8 +204,11 @@ export default function App() {
     return unsubscribe;
   }, [applyThemeClass]);
 
+  const userId = user?.id;
+  const isEmailVerified = Boolean(user?.emailVerified);
+
   useEffect(() => {
-    if (user) {
+    if (userId && isEmailVerified) {
       void loadDocuments();
       void refreshUsage();
     } else {
@@ -217,10 +220,14 @@ export default function App() {
       setSummaryModalOpen(false);
       setActiveCitation(null);
       setReviewQuiz(null);
-      setVerificationNotice(null);
+      setConfirmDeleteDocId(null);
+      setDraftPrompt(null);
       setUploadModalOpen(false);
+      if (!userId) {
+        setVerificationNotice(null);
+      }
     }
-  }, [user?.id, loadDocuments, refreshUsage]);
+  }, [userId, isEmailVerified, loadDocuments, refreshUsage]);
 
   const handleLogout = async () => {
     try {
@@ -266,6 +273,8 @@ export default function App() {
     try {
       const refreshed = await refreshCurrentUser();
       if (refreshed) {
+        const refreshedToken = await refreshed.getIdToken();
+        setAuthToken(refreshedToken);
         setUser({
           id: refreshed.uid,
           name:
@@ -278,6 +287,7 @@ export default function App() {
         if (!refreshed.emailVerified) {
           setVerificationNotice('Not verified yet. Open the link in your email first.');
         } else {
+          setVerificationNotice(null);
           addToast({ type: 'success', title: 'Email verified' });
         }
       }
@@ -292,6 +302,7 @@ export default function App() {
   };
 
   const handleSelectSidebarDocument = (docId: string) => {
+    if (!isEmailVerified) return;
     const wasMultiDoc = searchAllDocs;
     setSearchAllDocs(false);
     if (docId !== selectedDocumentId || wasMultiDoc) {
@@ -308,6 +319,7 @@ export default function App() {
   };
 
   const handleDeleteSidebarDocument = async (doc: DocumentItem) => {
+    if (!isEmailVerified) return;
     setDeletingDocId(doc.id);
     try {
       await deleteDocument(doc.id);
@@ -428,11 +440,13 @@ export default function App() {
       <div className="p-3.5 pb-2 shrink-0">
         <button
           type="button"
+          disabled={!isEmailVerified}
           onClick={() => {
+            if (!isEmailVerified) return;
             setUploadModalOpen(true);
             setMobileMenuOpen(false);
           }}
-          className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-3.5 py-2.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 transition-colors cursor-pointer whitespace-nowrap"
+          className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-3.5 py-2.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-indigo-600 transition-colors cursor-pointer whitespace-nowrap"
         >
           <Plus className="h-4 w-4 shrink-0" />
           <span>New document</span>
@@ -443,11 +457,15 @@ export default function App() {
       <div className="flex-1 min-h-0 flex flex-col px-3 pt-2 pb-2 overflow-hidden">
         <div className="px-2 pb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500 shrink-0">
           <span>Documents</span>
-          <span className="font-mono tabular-nums">{documents.length}</span>
+          <span className="font-mono tabular-nums">{isEmailVerified ? documents.length : 0}</span>
         </div>
 
         <div className="flex-1 overflow-y-auto space-y-1 pr-0.5">
-          {loadingDocs && documents.length === 0 ? (
+          {!isEmailVerified ? (
+            <div className="px-2 py-3 text-xs text-slate-400 dark:text-slate-500 leading-relaxed">
+              Verify your email address to access documents and study data.
+            </div>
+          ) : loadingDocs && documents.length === 0 ? (
             <div className="space-y-2 px-1 py-1 animate-pulse">
               {[1, 2, 3].map((i) => (
                 <div
@@ -608,7 +626,7 @@ export default function App() {
     </div>
   );
 
-  const showDesktopSourcePanel = activeTab === 'chat' && activeCitation !== null;
+  const showDesktopSourcePanel = isEmailVerified && activeTab === 'chat' && activeCitation !== null;
 
   return (
     <div className="h-screen w-full overflow-hidden bg-slate-50 dark:bg-slate-950 flex">
@@ -648,7 +666,7 @@ export default function App() {
             </span>
           </div>
 
-          {activeTab === 'chat' && (
+          {isEmailVerified && activeTab === 'chat' && (
             <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg shrink-0">
               <button
                 type="button"
@@ -679,8 +697,8 @@ export default function App() {
           )}
         </header>
 
-        {/* Email verification notice if needed */}
-        {!user.emailVerified && (
+        {/* Email verification notice on Settings when unverified */}
+        {!isEmailVerified && activeTab === 'settings' && (
           <div className="mx-4 mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-4 py-2.5 text-xs text-amber-950 dark:text-amber-200 shrink-0">
             <div className="flex items-start gap-2 min-w-0">
               <Mail className="h-4 w-4 text-amber-700 dark:text-amber-400 mt-0.5 shrink-0" />
@@ -688,7 +706,7 @@ export default function App() {
                 <span className="font-medium">Verify your email address</span>
                 <span className="text-amber-800 dark:text-amber-300">
                   {' '}
-                  · Confirm {user.email} to sync your profile.
+                  · Confirm {user.email} to unlock study features and sync your profile.
                 </span>
                 {verificationNotice && (
                   <span className="block text-[11px] text-amber-800 dark:text-amber-300 mt-0.5">
@@ -721,7 +739,79 @@ export default function App() {
 
         {/* Active Center Workspace Content */}
         <main className="flex-1 min-h-0 overflow-y-auto">
-          {activeTab === 'chat' && (
+          {!isEmailVerified && activeTab !== 'settings' && (
+            <div className="flex min-h-full items-center justify-center p-6">
+              <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 sm:p-8 shadow-xs text-center space-y-5">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400">
+                  <Mail className="h-6 w-6" />
+                </div>
+                <div className="space-y-2">
+                  <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                    Verify your email to use StudyMate AI
+                  </h2>
+                  <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                    Please confirm{' '}
+                    <span className="font-medium text-slate-900 dark:text-slate-200">
+                      {user.email}
+                    </span>{' '}
+                    before accessing documents, chats, summaries, quizzes, flashcards, or history.
+                    After opening the link in your inbox, click Refresh below to continue immediately.
+                  </p>
+                </div>
+
+                {verificationNotice && (
+                  <div
+                    role="status"
+                    className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+                  >
+                    {verificationNotice}
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={checkingVerification}
+                    onClick={() => void handleResendVerification()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                  >
+                    {checkingVerification && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>Resend email</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={checkingVerification}
+                    onClick={() => void handleCheckVerification()}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${checkingVerification ? 'animate-spin' : ''}`}
+                    />
+                    <span>I&apos;ve verified &mdash; Refresh</span>
+                  </button>
+                </div>
+
+                <div className="pt-1 border-t border-slate-100 dark:border-slate-800 flex items-center justify-center gap-4 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('settings')}
+                    className="font-medium text-slate-600 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
+                  >
+                    Open Settings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleLogout()}
+                    className="font-medium text-slate-500 dark:text-slate-400 hover:text-red-600 dark:hover:text-red-400 cursor-pointer"
+                  >
+                    Sign out
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isEmailVerified && activeTab === 'chat' && (
             <>
               <div
                 className={`h-full ${
@@ -785,7 +875,7 @@ export default function App() {
             </>
           )}
 
-          {activeTab === 'quizzes' && (
+          {isEmailVerified && activeTab === 'quizzes' && (
             <QuizzesView
               documents={documents}
               selectedDocumentId={selectedDocumentId}
@@ -797,7 +887,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'flashcards' && (
+          {isEmailVerified && activeTab === 'flashcards' && (
             <FlashcardsView
               userId={user.id}
               documents={documents}
@@ -809,7 +899,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'history' && (
+          {isEmailVerified && activeTab === 'history' && (
             <HistoryView
               onOpenChatSession={handleOpenChatSession}
               onReviewQuiz={handleReviewQuiz}
@@ -864,7 +954,7 @@ export default function App() {
         </aside>
       )}
 
-      {uploadModalOpen && (
+      {isEmailVerified && uploadModalOpen && (
         <UploadModal
           usage={usage}
           onClose={() => setUploadModalOpen(false)}
@@ -873,7 +963,7 @@ export default function App() {
         />
       )}
 
-      {summaryModalOpen && (() => {
+      {isEmailVerified && summaryModalOpen && (() => {
         const selectedDocObj = documents.find((d) => d.id === selectedDocumentId);
         return selectedDocObj ? (
           <SummaryModal

@@ -31,10 +31,6 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.uid == userId;
     }
 
-    function isSignedInOwner(userId) {
-      return isSignedIn() && request.auth.uid == userId;
-    }
-
     function isValidUserProfilePublic(data, userId) {
       return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt'])
@@ -530,20 +526,20 @@ service cloud.firestore {
     match /users/{userId}/chats/{documentId} {
       allow get: if isValidId(userId)
         && isValidId(documentId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && (resource == null || existing().userId == request.auth.uid);
       allow list: if isValidId(userId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && existing().userId == request.auth.uid;
       allow create: if isValidId(userId)
         && isValidId(documentId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && isValidDocumentChat(incoming(), userId, documentId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isValidId(documentId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && isValidDocumentChat(incoming(), userId, documentId)
         && incoming().userId == existing().userId
         && incoming().documentId == existing().documentId
@@ -557,27 +553,27 @@ service cloud.firestore {
         ]);
       allow delete: if isValidId(userId)
         && isValidId(documentId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && existing().userId == request.auth.uid;
 
       match /messages/{messageId} {
         allow get: if isValidId(userId)
           && isValidId(documentId)
           && isValidId(messageId)
-          && isSignedInOwner(userId)
+          && isOwner(userId)
           && (resource == null || (
             existing().userId == request.auth.uid
             && get(/databases/$(database)/documents/users/$(userId)/chats/$(documentId)).data.userId == request.auth.uid
           ));
         allow list: if isValidId(userId)
           && isValidId(documentId)
-          && isSignedInOwner(userId)
+          && isOwner(userId)
           && existing().userId == request.auth.uid
           && existing().documentId == documentId;
         allow create: if isValidId(userId)
           && isValidId(documentId)
           && isValidId(messageId)
-          && isSignedInOwner(userId)
+          && isOwner(userId)
           && isValidChatMessage(incoming(), userId, documentId, messageId)
           && incoming().createdAt == request.time
           && existsAfter(/databases/$(database)/documents/users/$(userId)/chats/$(documentId))
@@ -585,7 +581,7 @@ service cloud.firestore {
         allow update: if isValidId(userId)
           && isValidId(documentId)
           && isValidId(messageId)
-          && isSignedInOwner(userId)
+          && isOwner(userId)
           && isValidChatMessage(incoming(), userId, documentId, messageId)
           && incoming().id == existing().id
           && incoming().userId == existing().userId
@@ -598,7 +594,7 @@ service cloud.firestore {
         allow delete: if isValidId(userId)
           && isValidId(documentId)
           && isValidId(messageId)
-          && isSignedInOwner(userId)
+          && isOwner(userId)
           && existing().userId == request.auth.uid;
       }
     }
@@ -606,20 +602,20 @@ service cloud.firestore {
     match /users/{userId}/summaries/{documentId} {
       allow get: if isValidId(userId)
         && isValidId(documentId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && (resource == null || existing().userId == request.auth.uid);
       allow list: if isValidId(userId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && existing().userId == request.auth.uid;
       allow create: if isValidId(userId)
         && isValidId(documentId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && isValidDocumentSummary(incoming(), userId, documentId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isValidId(documentId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && isValidDocumentSummary(incoming(), userId, documentId)
         && incoming().userId == existing().userId
         && incoming().documentId == existing().documentId
@@ -633,27 +629,27 @@ service cloud.firestore {
         ]);
       allow delete: if isValidId(userId)
         && isValidId(documentId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && existing().userId == request.auth.uid;
     }
 
     match /users/{userId}/flashcards/{cardId} {
       allow get: if isValidId(userId)
         && isValidId(cardId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && (resource == null || existing().userId == request.auth.uid);
       allow list: if isValidId(userId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && existing().userId == request.auth.uid;
       allow create: if isValidId(userId)
         && isValidId(cardId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && isValidUserFlashcard(incoming(), userId, cardId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isValidId(cardId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && isValidUserFlashcard(incoming(), userId, cardId)
         && incoming().id == existing().id
         && incoming().userId == existing().userId
@@ -672,27 +668,27 @@ service cloud.firestore {
         ]);
       allow delete: if isValidId(userId)
         && isValidId(cardId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && existing().userId == request.auth.uid;
     }
 
     match /users/{userId}/quizzes/{quizId} {
       allow get: if isValidId(userId)
         && isValidId(quizId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && (resource == null || existing().userId == request.auth.uid);
       allow list: if isValidId(userId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && existing().userId == request.auth.uid;
       allow create: if isValidId(userId)
         && isValidId(quizId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && isValidUserQuizResult(incoming(), userId, quizId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(userId)
         && isValidId(quizId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && isValidUserQuizResult(incoming(), userId, quizId)
         && incoming().id == existing().id
         && incoming().userId == existing().userId
@@ -708,28 +704,28 @@ service cloud.firestore {
         ]);
       allow delete: if isValidId(userId)
         && isValidId(quizId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && existing().userId == request.auth.uid;
     }
 
     match /users/{userId}/evaluations/{runId} {
       allow get: if isValidId(userId)
         && isValidId(runId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && (resource == null || existing().userId == request.auth.uid);
       allow list: if isValidId(userId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && existing().userId == request.auth.uid;
       allow create: if isValidId(userId)
         && isValidId(runId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && isValidEvaluationRun(incoming(), userId, runId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if false;
       allow delete: if isValidId(userId)
         && isValidId(runId)
-        && isSignedInOwner(userId)
+        && isOwner(userId)
         && existing().userId == request.auth.uid;
     }
   }

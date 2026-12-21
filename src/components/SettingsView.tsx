@@ -12,6 +12,7 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react';
+import { setAuthToken } from '../api';
 import {
   changeAccountPassword,
   deleteCurrentAccount,
@@ -150,6 +151,8 @@ export function SettingsView({
     try {
       const refreshed = await refreshCurrentUser();
       if (refreshed) {
+        const refreshedToken = await refreshed.getIdToken();
+        setAuthToken(refreshedToken);
         onUserUpdated({
           id: refreshed.uid,
           name: refreshed.displayName || user.name,
@@ -231,11 +234,62 @@ export function SettingsView({
       </div>
 
       {settingsSection === 'evaluation' ? (
-        <EvaluationPanel
-          documents={documents}
-          onOpenUploadModal={onOpenUploadModal}
-          onNotify={onNotify}
-        />
+        user.emailVerified ? (
+          <EvaluationPanel
+            documents={documents}
+            onOpenUploadModal={onOpenUploadModal}
+            onNotify={onNotify}
+          />
+        ) : (
+          <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs space-y-4">
+            {error && (
+              <div
+                role="alert"
+                className="flex items-start gap-2.5 rounded-xl border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-sm text-red-800 dark:text-red-200"
+              >
+                <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400 mt-0.5 shrink-0" />
+                <span>{error}</span>
+              </div>
+            )}
+            {statusMessage && (
+              <div
+                role="status"
+                className="flex items-start gap-2.5 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-sm text-emerald-900 dark:text-emerald-200"
+              >
+                <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
+                <span>{statusMessage}</span>
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <h3 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Verify your email to use Evaluation
+              </h3>
+              <p className="text-sm text-slate-600 dark:text-slate-400">
+                Confirm <span className="font-medium text-slate-900 dark:text-slate-200">{user.email}</span> before running RAG evaluations or viewing saved evaluation runs.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={verifyingEmail}
+                onClick={() => void handleResendVerification()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+              >
+                {verifyingEmail && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>Resend verification email</span>
+              </button>
+              <button
+                type="button"
+                disabled={verifyingEmail}
+                onClick={() => void handleRefreshVerification()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Refresh status</span>
+              </button>
+            </div>
+          </section>
+        )
       ) : (
         <>
           {error && (
