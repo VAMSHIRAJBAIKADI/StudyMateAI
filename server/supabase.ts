@@ -73,6 +73,17 @@ export function getSupabaseAdmin(): SupabaseClient | null {
   return cachedClient;
 }
 
+export function requireSupabaseAdmin(): SupabaseClient {
+  const client = getSupabaseAdmin();
+  if (!client) {
+    throw new SupabaseVectorError(
+      'Database is not configured on the server. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in environment variables.',
+      { statusCode: 503, code: 'SUPABASE_NOT_CONFIGURED' }
+    );
+  }
+  return client;
+}
+
 export function formatPgvectorLiteral(embedding: number[]): string {
   if (!Array.isArray(embedding) || embedding.length !== EMBEDDING_DIMENSIONS) {
     throw new SupabaseVectorError(
@@ -110,6 +121,20 @@ export function classifySupabaseError(
       : String(error);
   const lower = rawMessage.toLowerCase();
 
+  if (code === '23505' || lower.includes('duplicate key value')) {
+    return new SupabaseVectorError(
+      `A record with this unique value already exists (${operation}).`,
+      { statusCode: 409, code: code || 'UNIQUE_VIOLATION', cause: error }
+    );
+  }
+
+  if (code === '23503' || lower.includes('violates foreign key constraint')) {
+    return new SupabaseVectorError(
+      `Referenced record was not found (${operation}).`,
+      { statusCode: 400, code: code || 'FOREIGN_KEY_VIOLATION', cause: error }
+    );
+  }
+
   if (
     code === '42P01' ||
     code === '42883' ||
@@ -120,7 +145,7 @@ export function classifySupabaseError(
     lower.includes('does not exist')
   ) {
     return new SupabaseVectorError(
-      'Vector database schema is not initialized in Supabase. Run the pgvector SQL migration first.',
+      'Supabase database schema is not initialized. Run supabase/migrations/002_full_supabase_schema.sql in your Supabase SQL Editor first.',
       { statusCode: 503, code: code || 'SCHEMA_MISSING', cause: error }
     );
   }
@@ -132,7 +157,7 @@ export function classifySupabaseError(
     errObj?.status === 403
   ) {
     return new SupabaseVectorError(
-      'Vector database authentication failed. Verify SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on the server.',
+      'Supabase authentication failed. Verify SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY on the server.',
       { statusCode: 503, code: code || 'SUPABASE_AUTH_FAILED', cause: error }
     );
   }
@@ -145,7 +170,7 @@ export function classifySupabaseError(
   }
 
   return new SupabaseVectorError(
-    `Vector database ${operation} failed. Please try again shortly.`,
+    `Database ${operation} failed. Please try again shortly.`,
     { statusCode: 503, code, cause: error }
   );
 }

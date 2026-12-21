@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import multer from 'multer';
+import os from 'os';
 import path from 'path';
 import {
   clearSessionCookie,
@@ -14,17 +15,16 @@ import {
   verifyPassword,
   type AuthenticatedRequest,
 } from './server/auth.ts';
-import {
-  DATA_DIR,
-  db,
-  type ChatMessageRow,
-  type ChatSessionRow,
-  type DocumentRow,
-  type DocumentSummaryRow,
-  type EvaluationRunRow,
-  type QuizRow,
-  type UserRow,
+import type {
+  ChatMessageRow,
+  ChatSessionRow,
+  DocumentRow,
+  DocumentSummaryRow,
+  EvaluationRunRow,
+  QuizRow,
+  UserRow,
 } from './server/db.ts';
+import { classifySupabaseError, requireSupabaseAdmin } from './server/supabase.ts';
 import {
   ALLOWED_QUIZ_QUESTION_COUNTS,
   classifyGeminiError,
@@ -81,7 +81,7 @@ import {
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_CHUNK_BYTES = 6 * 1024 * 1024; // 6 MB per chunk request (safe under proxy limits)
-const UPLOAD_TEMP_DIR = path.join(DATA_DIR, 'uploads');
+const UPLOAD_TEMP_DIR = path.join(os.tmpdir(), 'studymate-uploads');
 fs.mkdirSync(UPLOAD_TEMP_DIR, { recursive: true });
 
 app.set('trust proxy', 1);
@@ -222,9 +222,22 @@ function formatErrorMessage(err: unknown): string {
   return 'An unexpected server error occurred.';
 }
 
+function sendDbOrServerError(res: Response, err: unknown, fallbackMessage: string): void {
+  if (err instanceof SupabaseVectorError) {
+    res.status(err.statusCode).json({ error: err.message });
+    return;
+  }
+  const classified = classifySupabaseError(err, 'operation');
+  if (classified.code && classified.code !== 'OPERATION_ERROR') {
+    res.status(classified.statusCode).json({ error: classified.message });
+    return;
+  }
+  res.status(500).json({ error: fallbackMessage });
+}
+
 // ---------- Auth Routes ----------
 
-app.post('/api/auth/signup', (req: Request, res: Response) => {
+app.post('/api/auth/signup', async (req: Request, res: Response) => {
   try {
     const name = sanitizeSingleLine(req.body?.name, 80);
     const email = sanitizeSingleLine(req.body?.email, 254).toLowerCase();
@@ -243,9 +256,16 @@ app.post('/api/auth/signup', (req: Request, res: Response) => {
       return;
     }
 
-    const existing = db
-      .prepare('SELECT id FROM users WHERE email = ?')
-      .get(email) as { id: string } | undefined;
+    const supabase = requireSupabaseAdmin();
+    const { data: existing, error: existingErr } = await supabase
+      .from('users')
+      .select('id')
+      .eq('email', email)
+      .maybeSingle();
+
+    if (existingErr) {
+      throw classifySupabaseError(existingErr, 'user lookup');
+    }
 
     if (existing) {
       res.status(409).json({ error: 'An account with this email already exists.' });
@@ -256,9 +276,21 @@ app.post('/api/auth/signup', (req: Request, res: Response) => {
     const createdAt = new Date().toISOString();
     const passwordHash = hashPassword(password);
 
-    db.prepare(
-      'INSERT INTO users (id, name, email, password_hash, created_at) VALUES (?, ?, ?, ?, ?)'
-    ).run(userId, name, email, passwordHash, createdAt);
+    const { error: insertErr } = await supabase.from('users').insert({
+      id: userId,
+      name,
+      email,
+      password_hash: passwordHash,
+      created_at: createdAt,
+    });
+
+    if (insertErr) {
+      if (insertErr.code === '23505') {
+        res.status(409).json({ error: 'An account with this email already exists.' });
+        return;
+      }
+      throw classifySupabaseError(insertErr, 'user signup');
+    }
 
     const user = { id: userId, name, email };
     const token = signSessionToken(user);
@@ -267,11 +299,11 @@ app.post('/api/auth/signup', (req: Request, res: Response) => {
     res.status(201).json({ user, token });
   } catch (err) {
     console.error('Signup error:', err);
-    res.status(500).json({ error: 'Failed to create account.' });
+    sendDbOrServerError(res, err, 'Failed to create account.');
   }
 });
 
-app.post('/api/auth/login', (req: Request, res: Response) => {
+app.post('/api/auth/login', async (req: Request, res: Response) => {
   try {
     const email = sanitizeSingleLine(req.body?.email, 254).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -281,23 +313,31 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
       return;
     }
 
-    const userRow = db
-      .prepare('SELECT id, name, email, password_hash FROM users WHERE email = ?')
-      .get(email) as UserRow | undefined;
+    const supabase = requireSupabaseAdmin();
+    const { data: userRow, error: lookupErr } = await supabase
+      .from('users')
+      .select('id, name, email, password_hash')
+      .eq('email', email)
+      .maybeSingle();
 
-    if (!userRow || !verifyPassword(password, userRow.password_hash)) {
+    if (lookupErr) {
+      throw classifySupabaseError(lookupErr, 'user login');
+    }
+
+    const typedUser = userRow as UserRow | null;
+    if (!typedUser || !verifyPassword(password, typedUser.password_hash)) {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
     }
 
-    const user = { id: userRow.id, name: userRow.name, email: userRow.email };
+    const user = { id: typedUser.id, name: typedUser.name, email: typedUser.email };
     const token = signSessionToken(user);
     setSessionCookie(req, res, token);
 
     res.json({ user, token });
   } catch (err) {
     console.error('Login error:', err);
-    res.status(500).json({ error: 'Failed to log in.' });
+    sendDbOrServerError(res, err, 'Failed to log in.');
   }
 });
 
@@ -307,6 +347,7 @@ app.post('/api/auth/logout', (req: Request, res: Response) => {
 });
 
 app.get('/api/health', (_req: Request, res: Response) => {
+  const supabaseReady = isSupabaseConfigured();
   res.json({
     ok: true,
     status: 'healthy',
@@ -314,8 +355,8 @@ app.get('/api/health', (_req: Request, res: Response) => {
     maxUploadMb: Math.round(MAX_UPLOAD_BYTES / (1024 * 1024)),
     firebaseAuthConfigured: isFirebaseAuthConfigured(),
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
-    supabaseVectorConfigured: isSupabaseConfigured(),
-    persistentDataDirConfigured: Boolean(process.env.DATA_DIR?.trim()),
+    supabaseConfigured: supabaseReady,
+    supabaseVectorConfigured: supabaseReady,
     timestamp: new Date().toISOString(),
   });
 });
@@ -324,23 +365,35 @@ app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) 
   res.json({ user: req.user });
 });
 
-app.get('/api/usage', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  res.json(getUserUsageSummary(req.user!.id));
+app.get('/api/usage', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    res.json(await getUserUsageSummary(req.user!.id));
+  } catch (err) {
+    console.error('Usage lookup error:', err);
+    sendDbOrServerError(res, err, 'Failed to load usage summary.');
+  }
 });
 
 // ---------- Document Routes ----------
 
-app.get('/api/documents', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const docs = db
-    .prepare(
-      `SELECT id, user_id, title, filename, file_type, file_size, page_count, chunk_count, created_at
-       FROM documents
-       WHERE user_id = ?
-       ORDER BY created_at DESC`
-    )
-    .all(req.user!.id) as DocumentRow[];
+app.get('/api/documents', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const supabase = requireSupabaseAdmin();
+    const { data, error } = await supabase
+      .from('documents')
+      .select('id, user_id, title, filename, file_type, file_size, page_count, chunk_count, created_at')
+      .eq('user_id', req.user!.id)
+      .order('created_at', { ascending: false });
 
-  res.json({ documents: docs });
+    if (error) {
+      throw classifySupabaseError(error, 'documents lookup');
+    }
+
+    res.json({ documents: (data ?? []) as DocumentRow[] });
+  } catch (err) {
+    console.error('Documents list error:', err);
+    sendDbOrServerError(res, err, 'Failed to load documents.');
+  }
 });
 
 interface UploadSession {
@@ -436,7 +489,7 @@ async function processExtractionAndSave(params: {
 
   const createdAt = new Date().toISOString();
 
-  await saveDocumentWithVectors(
+  return saveDocumentWithVectors(
     {
       id: documentId,
       userId: params.userId,
@@ -457,25 +510,18 @@ async function processExtractionAndSave(params: {
       embedding: embeddings[idx],
     }))
   );
-
-  return db
-    .prepare(
-      `SELECT id, user_id, title, filename, file_type, file_size, page_count, chunk_count, created_at
-       FROM documents WHERE id = ?`
-    )
-    .get(documentId) as DocumentRow;
 }
 
 app.post('/api/documents/upload/init', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     cleanupExpiredUploadSessions();
     const userId = req.user!.id;
-    const rateStatus = checkRateLimit(userId, 'upload');
+    const rateStatus = await checkRateLimit(userId, 'upload');
     if (!rateStatus.allowed) {
       res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
       res.status(429).json({
         error: rateStatus.message,
-        usage: getUserUsageSummary(userId),
+        usage: await getUserUsageSummary(userId),
       });
       return;
     }
@@ -611,12 +657,12 @@ app.post(
 app.post('/api/documents/ocr-page', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user!.id;
-    const rateStatus = checkRateLimit(userId, 'upload');
+    const rateStatus = await checkRateLimit(userId, 'upload');
     if (!rateStatus.allowed) {
       res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
       res.status(429).json({
         error: rateStatus.message,
-        usage: getUserUsageSummary(userId),
+        usage: await getUserUsageSummary(userId),
       });
       return;
     }
@@ -676,12 +722,12 @@ app.post('/api/documents/upload/complete', requireAuth, async (req: Authenticate
   uploadSessions.delete(uploadId);
 
   try {
-    const rateStatus = checkRateLimit(userId, 'upload');
+    const rateStatus = await checkRateLimit(userId, 'upload');
     if (!rateStatus.allowed) {
       res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
       res.status(429).json({
         error: rateStatus.message,
-        usage: getUserUsageSummary(userId),
+        usage: await getUserUsageSummary(userId),
       });
       return;
     }
@@ -751,10 +797,10 @@ app.post('/api/documents/upload/complete', requireAuth, async (req: Authenticate
       extraction,
     });
 
-    recordUsageEvent(userId, 'upload');
+    await recordUsageEvent(userId, 'upload');
     res.status(201).json({
       document: createdDoc,
-      usage: getUserUsageSummary(userId),
+      usage: await getUserUsageSummary(userId),
     });
   } catch (err) {
     const msg = formatErrorMessage(err);
@@ -784,15 +830,21 @@ app.post('/api/documents/upload/complete', requireAuth, async (req: Authenticate
 app.post(
   '/api/documents/upload',
   requireAuth,
-  (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    const userId = req.user!.id;
-    const rateStatus = checkRateLimit(userId, 'upload');
-    if (!rateStatus.allowed) {
-      res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
-      res.status(429).json({
-        error: rateStatus.message,
-        usage: getUserUsageSummary(userId),
-      });
+  async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    try {
+      const userId = req.user!.id;
+      const rateStatus = await checkRateLimit(userId, 'upload');
+      if (!rateStatus.allowed) {
+        res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
+        res.status(429).json({
+          error: rateStatus.message,
+          usage: await getUserUsageSummary(userId),
+        });
+        return;
+      }
+    } catch (err) {
+      console.error('[Upload] Rate limit check failed:', err);
+      sendDbOrServerError(res, err, 'Failed to verify upload quota.');
       return;
     }
     upload.single('file')(req, res, (err) => {
@@ -856,10 +908,10 @@ app.post(
         extraction,
       });
 
-      recordUsageEvent(userId, 'upload');
+      await recordUsageEvent(userId, 'upload');
       res.status(201).json({
         document: createdDoc,
-        usage: getUserUsageSummary(userId),
+        usage: await getUserUsageSummary(userId),
       });
     } catch (err) {
       const msg = formatErrorMessage(err);
@@ -893,11 +945,21 @@ app.get('/api/documents/:id/pages', requireAuth, async (req: AuthenticatedReques
       return;
     }
 
-    const doc = db
-      .prepare('SELECT id, title, file_type, page_count FROM documents WHERE id = ? AND user_id = ?')
-      .get(docId, req.user!.id) as
+    const supabase = requireSupabaseAdmin();
+    const { data: docData, error: docError } = await supabase
+      .from('documents')
+      .select('id, title, file_type, page_count')
+      .eq('id', docId)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (docError) {
+      throw classifySupabaseError(docError, 'document lookup');
+    }
+
+    const doc = docData as
       | { id: string; title: string; file_type: string; page_count: number }
-      | undefined;
+      | null;
 
     if (!doc) {
       res.status(404).json({ error: 'Document not found.' });
@@ -936,9 +998,17 @@ app.delete('/api/documents/:id', requireAuth, async (req: AuthenticatedRequest, 
       return;
     }
 
-    const existing = db
-      .prepare('SELECT id FROM documents WHERE id = ? AND user_id = ?')
-      .get(docId, req.user!.id) as { id: string } | undefined;
+    const supabase = requireSupabaseAdmin();
+    const { data: existing, error: existingErr } = await supabase
+      .from('documents')
+      .select('id')
+      .eq('id', docId)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (existingErr) {
+      throw classifySupabaseError(existingErr, 'document lookup');
+    }
 
     if (!existing) {
       res.status(404).json({ error: 'Document not found.' });
@@ -946,7 +1016,15 @@ app.delete('/api/documents/:id', requireAuth, async (req: AuthenticatedRequest, 
     }
 
     await deleteDocumentVectors(req.user!.id, docId);
-    db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(docId, req.user!.id);
+    const { error: deleteErr } = await supabase
+      .from('documents')
+      .delete()
+      .eq('id', docId)
+      .eq('user_id', req.user!.id);
+
+    if (deleteErr) {
+      throw classifySupabaseError(deleteErr, 'document delete');
+    }
 
     res.json({ ok: true });
   } catch (err) {
@@ -960,45 +1038,62 @@ app.delete('/api/documents/:id', requireAuth, async (req: AuthenticatedRequest, 
 
 // ---------- Document Summary & Flashcard Generation Routes ----------
 
-app.get('/api/documents/:id/summary', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const docId = String(req.params.id);
-  if (!isSafeId(docId)) {
-    res.status(400).json({ error: 'Invalid document identifier.' });
-    return;
+app.get('/api/documents/:id/summary', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const docId = String(req.params.id);
+    if (!isSafeId(docId)) {
+      res.status(400).json({ error: 'Invalid document identifier.' });
+      return;
+    }
+
+    const supabase = requireSupabaseAdmin();
+    const { data: doc, error: docErr } = await supabase
+      .from('documents')
+      .select('id, title')
+      .eq('id', docId)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (docErr) {
+      throw classifySupabaseError(docErr, 'document lookup');
+    }
+
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+
+    const { data: rowData, error: rowErr } = await supabase
+      .from('document_summaries')
+      .select('document_id, user_id, document_title, summary, key_points_json, created_at, updated_at')
+      .eq('user_id', req.user!.id)
+      .eq('document_id', docId)
+      .maybeSingle();
+
+    if (rowErr) {
+      throw classifySupabaseError(rowErr, 'summary lookup');
+    }
+
+    const row = rowData as DocumentSummaryRow | null;
+    if (!row) {
+      res.json({ summary: null });
+      return;
+    }
+
+    res.json({
+      summary: {
+        documentId: row.document_id,
+        documentTitle: row.document_title,
+        summary: row.summary,
+        keyPoints: JSON.parse(row.key_points_json) as string[],
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      },
+    });
+  } catch (err) {
+    console.error('[Summary] Lookup failed:', err);
+    sendDbOrServerError(res, err, 'Failed to load document summary.');
   }
-
-  const doc = db
-    .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
-    .get(docId, req.user!.id) as { id: string; title: string } | undefined;
-
-  if (!doc) {
-    res.status(404).json({ error: 'Document not found.' });
-    return;
-  }
-
-  const row = db
-    .prepare(
-      `SELECT document_id, user_id, document_title, summary, key_points_json, created_at, updated_at
-       FROM document_summaries
-       WHERE user_id = ? AND document_id = ?`
-    )
-    .get(req.user!.id, docId) as DocumentSummaryRow | undefined;
-
-  if (!row) {
-    res.json({ summary: null });
-    return;
-  }
-
-  res.json({
-    summary: {
-      documentId: row.document_id,
-      documentTitle: row.document_title,
-      summary: row.summary,
-      keyPoints: JSON.parse(row.key_points_json) as string[],
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    },
-  });
 });
 
 app.post('/api/documents/:id/summary', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -1010,10 +1105,19 @@ app.post('/api/documents/:id/summary', requireAuth, async (req: AuthenticatedReq
     }
 
     const userId = req.user!.id;
-    const doc = db
-      .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
-      .get(docId, userId) as { id: string; title: string } | undefined;
+    const supabase = requireSupabaseAdmin();
+    const { data: docData, error: docErr } = await supabase
+      .from('documents')
+      .select('id, title')
+      .eq('id', docId)
+      .eq('user_id', userId)
+      .maybeSingle();
 
+    if (docErr) {
+      throw classifySupabaseError(docErr, 'document lookup');
+    }
+
+    const doc = docData as { id: string; title: string } | null;
     if (!doc) {
       res.status(404).json({ error: 'Document not found.' });
       return;
@@ -1033,21 +1137,37 @@ app.post('/api/documents/:id/summary', requireAuth, async (req: AuthenticatedReq
     });
 
     const now = new Date().toISOString();
-    const existing = db
-      .prepare('SELECT created_at FROM document_summaries WHERE user_id = ? AND document_id = ?')
-      .get(userId, docId) as { created_at: string } | undefined;
+    const { data: existingData, error: existingErr } = await supabase
+      .from('document_summaries')
+      .select('created_at')
+      .eq('user_id', userId)
+      .eq('document_id', docId)
+      .maybeSingle();
 
-    const createdAt = existing?.created_at ?? now;
+    if (existingErr) {
+      throw classifySupabaseError(existingErr, 'summary lookup');
+    }
 
-    db.prepare(
-      `INSERT INTO document_summaries (document_id, user_id, document_title, summary, key_points_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(user_id, document_id) DO UPDATE SET
-         document_title = excluded.document_title,
-         summary = excluded.summary,
-         key_points_json = excluded.key_points_json,
-         updated_at = excluded.updated_at`
-    ).run(docId, userId, doc.title, generated.summary, JSON.stringify(generated.keyPoints), createdAt, now);
+    const createdAt = (existingData as { created_at: string } | null)?.created_at ?? now;
+
+    const { error: upsertErr } = await supabase
+      .from('document_summaries')
+      .upsert(
+        {
+          document_id: docId,
+          user_id: userId,
+          document_title: doc.title,
+          summary: generated.summary,
+          key_points_json: JSON.stringify(generated.keyPoints),
+          created_at: createdAt,
+          updated_at: now,
+        },
+        { onConflict: 'user_id,document_id' }
+      );
+
+    if (upsertErr) {
+      throw classifySupabaseError(upsertErr, 'summary save');
+    }
 
     res.json({
       summary: {
@@ -1087,10 +1207,19 @@ app.post('/api/flashcards/generate', requireAuth, async (req: AuthenticatedReque
       return;
     }
 
-    const doc = db
-      .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
-      .get(documentId, userId) as { id: string; title: string } | undefined;
+    const supabase = requireSupabaseAdmin();
+    const { data: docData, error: docErr } = await supabase
+      .from('documents')
+      .select('id, title')
+      .eq('id', documentId)
+      .eq('user_id', userId)
+      .maybeSingle();
 
+    if (docErr) {
+      throw classifySupabaseError(docErr, 'document lookup');
+    }
+
+    const doc = docData as { id: string; title: string } | null;
     if (!doc) {
       res.status(404).json({ error: 'Selected document not found.' });
       return;
@@ -1130,86 +1259,164 @@ app.post('/api/flashcards/generate', requireAuth, async (req: AuthenticatedReque
 
 // ---------- Chat Routes ----------
 
-app.get('/api/chats', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const sessions = db
-    .prepare(
-      `SELECT cs.id, cs.user_id,
-              COALESCE(cs.document_id, 'all_documents') AS document_id,
-              cs.search_all, cs.title, cs.created_at, cs.updated_at,
-              COALESCE(d.title, 'All Documents') AS document_title,
-              (SELECT COUNT(*) FROM chat_messages cm WHERE cm.session_id = cs.id) AS message_count
-       FROM chat_sessions cs
-       LEFT JOIN documents d ON d.id = cs.document_id
-       WHERE cs.user_id = ?
-       ORDER BY cs.updated_at DESC`
-    )
-    .all(req.user!.id);
+app.get('/api/chats', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const supabase = requireSupabaseAdmin();
 
-  res.json({ chats: sessions });
+    const [sessionsRes, docsRes, msgsRes] = await Promise.all([
+      supabase
+        .from('chat_sessions')
+        .select('id, user_id, document_id, search_all, title, created_at, updated_at')
+        .eq('user_id', userId)
+        .order('updated_at', { ascending: false }),
+      supabase
+        .from('documents')
+        .select('id, title')
+        .eq('user_id', userId),
+      supabase
+        .from('chat_messages')
+        .select('session_id')
+        .eq('user_id', userId),
+    ]);
+
+    if (sessionsRes.error) throw classifySupabaseError(sessionsRes.error, 'chat sessions lookup');
+    if (docsRes.error) throw classifySupabaseError(docsRes.error, 'documents lookup');
+    if (msgsRes.error) throw classifySupabaseError(msgsRes.error, 'chat message count lookup');
+
+    const docTitleMap = new Map<string, string>();
+    for (const d of (docsRes.data ?? []) as Array<{ id: string; title: string }>) {
+      docTitleMap.set(d.id, d.title);
+    }
+
+    const msgCountMap = new Map<string, number>();
+    for (const m of (msgsRes.data ?? []) as Array<{ session_id: string }>) {
+      msgCountMap.set(m.session_id, (msgCountMap.get(m.session_id) ?? 0) + 1);
+    }
+
+    const chats = ((sessionsRes.data ?? []) as ChatSessionRow[]).map((cs) => ({
+      id: cs.id,
+      user_id: cs.user_id,
+      document_id: cs.document_id ?? 'all_documents',
+      search_all: cs.search_all ? 1 : 0,
+      title: cs.title,
+      created_at: cs.created_at,
+      updated_at: cs.updated_at,
+      document_title: cs.document_id ? docTitleMap.get(cs.document_id) ?? 'All Documents' : 'All Documents',
+      message_count: msgCountMap.get(cs.id) ?? 0,
+    }));
+
+    res.json({ chats });
+  } catch (err) {
+    console.error('[Chats] List failed:', err);
+    sendDbOrServerError(res, err, 'Failed to load chat history.');
+  }
 });
 
-app.get('/api/chats/:sessionId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const sessionId = String(req.params.sessionId);
-  if (!isSafeId(sessionId)) {
-    res.status(400).json({ error: 'Invalid chat session identifier.' });
-    return;
+app.get('/api/chats/:sessionId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId);
+    if (!isSafeId(sessionId)) {
+      res.status(400).json({ error: 'Invalid chat session identifier.' });
+      return;
+    }
+
+    const userId = req.user!.id;
+    const supabase = requireSupabaseAdmin();
+
+    const { data: sessionData, error: sessionErr } = await supabase
+      .from('chat_sessions')
+      .select('id, user_id, document_id, search_all, title, created_at, updated_at')
+      .eq('id', sessionId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (sessionErr) throw classifySupabaseError(sessionErr, 'chat session lookup');
+
+    const rawSession = sessionData as ChatSessionRow | null;
+    if (!rawSession) {
+      res.status(404).json({ error: 'Chat session not found.' });
+      return;
+    }
+
+    let documentTitle = 'All Documents';
+    if (rawSession.document_id) {
+      const { data: docData, error: docErr } = await supabase
+        .from('documents')
+        .select('title')
+        .eq('id', rawSession.document_id)
+        .eq('user_id', userId)
+        .maybeSingle();
+      if (docErr) throw classifySupabaseError(docErr, 'document lookup');
+      if (docData && typeof (docData as { title?: unknown }).title === 'string') {
+        documentTitle = (docData as { title: string }).title;
+      }
+    }
+
+    const { data: msgsData, error: msgsErr } = await supabase
+      .from('chat_messages')
+      .select('id, session_id, user_id, role, content, sources_json, created_at')
+      .eq('session_id', sessionId)
+      .eq('user_id', userId)
+      .order('created_at', { ascending: true });
+
+    if (msgsErr) throw classifySupabaseError(msgsErr, 'chat messages lookup');
+
+    const messages = (msgsData ?? []) as ChatMessageRow[];
+
+    res.json({
+      session: {
+        id: rawSession.id,
+        user_id: rawSession.user_id,
+        document_id: rawSession.document_id ?? 'all_documents',
+        search_all: rawSession.search_all ? 1 : 0,
+        title: rawSession.title,
+        created_at: rawSession.created_at,
+        updated_at: rawSession.updated_at,
+        document_title: documentTitle,
+      },
+      messages: messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: m.content,
+        sources: m.sources_json ? JSON.parse(m.sources_json) : [],
+        created_at: m.created_at,
+      })),
+    });
+  } catch (err) {
+    console.error('[Chats] Detail failed:', err);
+    sendDbOrServerError(res, err, 'Failed to load chat session.');
   }
-
-  const session = db
-    .prepare(
-      `SELECT cs.id, cs.user_id,
-              COALESCE(cs.document_id, 'all_documents') AS document_id,
-              cs.search_all, cs.title, cs.created_at, cs.updated_at,
-              COALESCE(d.title, 'All Documents') AS document_title
-       FROM chat_sessions cs
-       LEFT JOIN documents d ON d.id = cs.document_id
-       WHERE cs.id = ? AND cs.user_id = ?`
-    )
-    .get(sessionId, req.user!.id) as (ChatSessionRow & { document_title: string }) | undefined;
-
-  if (!session) {
-    res.status(404).json({ error: 'Chat session not found.' });
-    return;
-  }
-
-  const messages = db
-    .prepare(
-      `SELECT id, session_id, user_id, role, content, sources_json, created_at
-       FROM chat_messages
-       WHERE session_id = ? AND user_id = ?
-       ORDER BY created_at ASC`
-    )
-    .all(sessionId, req.user!.id) as ChatMessageRow[];
-
-  res.json({
-    session,
-    messages: messages.map((m) => ({
-      id: m.id,
-      role: m.role,
-      content: m.content,
-      sources: m.sources_json ? JSON.parse(m.sources_json) : [],
-      created_at: m.created_at,
-    })),
-  });
 });
 
-app.delete('/api/chats/:sessionId', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const sessionId = String(req.params.sessionId);
-  if (!isSafeId(sessionId)) {
-    res.status(400).json({ error: 'Invalid chat session identifier.' });
-    return;
+app.delete('/api/chats/:sessionId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId);
+    if (!isSafeId(sessionId)) {
+      res.status(400).json({ error: 'Invalid chat session identifier.' });
+      return;
+    }
+
+    const supabase = requireSupabaseAdmin();
+    const { data, error } = await supabase
+      .from('chat_sessions')
+      .delete()
+      .eq('id', sessionId)
+      .eq('user_id', req.user!.id)
+      .select('id');
+
+    if (error) throw classifySupabaseError(error, 'chat session delete');
+
+    if (!data || data.length === 0) {
+      res.status(404).json({ error: 'Chat session not found.' });
+      return;
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[Chats] Delete failed:', err);
+    sendDbOrServerError(res, err, 'Failed to delete chat session.');
   }
-
-  const result = db
-    .prepare('DELETE FROM chat_sessions WHERE id = ? AND user_id = ?')
-    .run(sessionId, req.user!.id);
-
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'Chat session not found.' });
-    return;
-  }
-
-  res.json({ ok: true });
 });
 
 app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -1235,71 +1442,129 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
     return;
   }
 
-  // Enforce per-user rate limit: 30 questions per hour
-  const rateStatus = checkRateLimit(userId, 'question');
-  if (!rateStatus.allowed) {
-    res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
-    res.status(429).json({
-      error: rateStatus.message,
-      usage: getUserUsageSummary(userId),
-    });
-    return;
-  }
-
-  let docTitleForRewrite = 'All uploaded study documents';
-  if (searchAll) {
-    const countRow = db
-      .prepare('SELECT COUNT(*) AS cnt FROM documents WHERE user_id = ?')
-      .get(userId) as { cnt: number };
-    if (!countRow || countRow.cnt === 0) {
-      res.status(404).json({ error: 'Upload at least one document before searching all documents.' });
-      return;
-    }
-  } else {
-    const doc = db
-      .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
-      .get(documentId, userId) as { id: string; title: string } | undefined;
-
-    if (!doc) {
-      res.status(404).json({ error: 'Selected document not found.' });
-      return;
-    }
-    docTitleForRewrite = doc.title;
-  }
-
+  let supabase;
   let sessionId = incomingSessionId;
+  let docTitleForRewrite = 'All uploaded study documents';
+  let dbPriorMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  const userMsgId = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  if (sessionId) {
-    const existingSession = db
-      .prepare('SELECT id, document_id, search_all FROM chat_sessions WHERE id = ? AND user_id = ?')
-      .get(sessionId, userId) as { id: string; document_id: string | null; search_all: number } | undefined;
+  try {
+    supabase = requireSupabaseAdmin();
 
-    const scopeMatches = searchAll
-      ? existingSession?.search_all === 1
-      : existingSession?.search_all === 0 && existingSession?.document_id === documentId;
-
-    if (!existingSession || !scopeMatches) {
-      res.status(404).json({ error: 'Chat session not found for this selection.' });
+    // Enforce per-user rate limit: 30 questions per hour
+    const rateStatus = await checkRateLimit(userId, 'question');
+    if (!rateStatus.allowed) {
+      res.setHeader('Retry-After', String(rateStatus.retryAfterSeconds));
+      res.status(429).json({
+        error: rateStatus.message,
+        usage: await getUserUsageSummary(userId),
+      });
       return;
     }
-  } else {
-    sessionId = crypto.randomUUID();
-    const sessionTitle =
-      question.length > 56 ? `${question.slice(0, 56).trim()}...` : question;
-    db.prepare(
-      `INSERT INTO chat_sessions (id, user_id, document_id, search_all, title, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(sessionId, userId, searchAll ? null : documentId, searchAll ? 1 : 0, sessionTitle, now, now);
-  }
 
-  const dbPriorMessages = db
-    .prepare(
-      `SELECT role, content FROM chat_messages
-       WHERE session_id = ? AND user_id = ?
-       ORDER BY created_at ASC`
-    )
-    .all(sessionId, userId) as Array<{ role: 'user' | 'assistant'; content: string }>;
+    if (searchAll) {
+      const { count, error: countErr } = await supabase
+        .from('documents')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId);
+      if (countErr) throw classifySupabaseError(countErr, 'document count check');
+      if (!count || count === 0) {
+        res.status(404).json({ error: 'Upload at least one document before searching all documents.' });
+        return;
+      }
+    } else {
+      const { data: docData, error: docErr } = await supabase
+        .from('documents')
+        .select('id, title')
+        .eq('id', documentId)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (docErr) throw classifySupabaseError(docErr, 'document lookup');
+
+      const doc = docData as { id: string; title: string } | null;
+      if (!doc) {
+        res.status(404).json({ error: 'Selected document not found.' });
+        return;
+      }
+      docTitleForRewrite = doc.title;
+    }
+
+    if (sessionId) {
+      const { data: existingSessionData, error: existingSessionErr } = await supabase
+        .from('chat_sessions')
+        .select('id, document_id, search_all')
+        .eq('id', sessionId)
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (existingSessionErr) {
+        throw classifySupabaseError(existingSessionErr, 'chat session lookup');
+      }
+
+      const existingSession = existingSessionData as
+        | { id: string; document_id: string | null; search_all: boolean | number }
+        | null;
+
+      const isSearchAllSession = Boolean(existingSession?.search_all);
+      const scopeMatches = searchAll
+        ? isSearchAllSession
+        : !isSearchAllSession && existingSession?.document_id === documentId;
+
+      if (!existingSession || !scopeMatches) {
+        res.status(404).json({ error: 'Chat session not found for this selection.' });
+        return;
+      }
+    } else {
+      sessionId = crypto.randomUUID();
+      const sessionTitle =
+        question.length > 56 ? `${question.slice(0, 56).trim()}...` : question;
+      const { error: createSessionErr } = await supabase.from('chat_sessions').insert({
+        id: sessionId,
+        user_id: userId,
+        document_id: searchAll ? null : documentId,
+        search_all: searchAll,
+        title: sessionTitle,
+        created_at: now,
+        updated_at: now,
+      });
+      if (createSessionErr) {
+        throw classifySupabaseError(createSessionErr, 'chat session insert');
+      }
+    }
+
+    const { data: priorRows, error: priorErr } = await supabase
+      .from('chat_messages')
+      .select('role, content')
+      .eq('session_id', sessionId)
+      .eq('user_id', userId)
+      .order('created_at', { ascending: true });
+
+    if (priorErr) throw classifySupabaseError(priorErr, 'chat history lookup');
+
+    dbPriorMessages = (priorRows ?? []) as Array<{ role: 'user' | 'assistant'; content: string }>;
+
+    const { error: insertUserMsgErr } = await supabase.from('chat_messages').insert({
+      id: userMsgId,
+      session_id: sessionId,
+      user_id: userId,
+      role: 'user',
+      content: question,
+      sources_json: null,
+      created_at: now,
+    });
+    if (insertUserMsgErr) {
+      throw classifySupabaseError(insertUserMsgErr, 'chat message insert');
+    }
+
+    // Record question usage event immediately before opening SSE stream
+    await recordUsageEvent(userId, 'question');
+  } catch (err) {
+    console.error('[Chat] Pre-stream setup failed:', err);
+    sendDbOrServerError(res, err, 'Failed to prepare chat request.');
+    return;
+  }
 
   // Fall back to sanitized client history (up to last 6 messages) when continuing a Firestore-hydrated thread
   const clientHistory: Array<{ role: 'user' | 'assistant'; content: string }> = Array.isArray(
@@ -1323,15 +1588,6 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
     : [];
 
   const last6History = (dbPriorMessages.length > 0 ? dbPriorMessages : clientHistory).slice(-6);
-
-  const userMsgId = crypto.randomUUID();
-  db.prepare(
-    `INSERT INTO chat_messages (id, session_id, user_id, role, content, sources_json, created_at)
-     VALUES (?, ?, ?, 'user', ?, NULL, ?)`
-  ).run(userMsgId, sessionId, userId, question, now);
-
-  // Record question usage event immediately before opening SSE stream
-  recordUsageEvent(userId, 'question');
 
   // Set up SSE stream
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1412,29 +1668,34 @@ app.post('/api/chats/stream', requireAuth, async (req: AuthenticatedRequest, res
     const assistantMsgId = crypto.randomUUID();
     const completedAt = new Date().toISOString();
 
-    db.prepare(
-      `INSERT INTO chat_messages (id, session_id, user_id, role, content, sources_json, created_at)
-       VALUES (?, ?, ?, 'assistant', ?, ?, ?)`
-    ).run(
-      assistantMsgId,
-      sessionId,
-      userId,
-      fullAnswer,
-      JSON.stringify(sources),
-      completedAt
-    );
+    const { error: insertAssistantErr } = await supabase.from('chat_messages').insert({
+      id: assistantMsgId,
+      session_id: sessionId,
+      user_id: userId,
+      role: 'assistant',
+      content: fullAnswer,
+      sources_json: JSON.stringify(sources),
+      created_at: completedAt,
+    });
+    if (insertAssistantErr) {
+      throw classifySupabaseError(insertAssistantErr, 'chat assistant message insert');
+    }
 
-    db.prepare('UPDATE chat_sessions SET updated_at = ? WHERE id = ?').run(
-      completedAt,
-      sessionId
-    );
+    const { error: updateSessionErr } = await supabase
+      .from('chat_sessions')
+      .update({ updated_at: completedAt })
+      .eq('id', sessionId)
+      .eq('user_id', userId);
+    if (updateSessionErr) {
+      throw classifySupabaseError(updateSessionErr, 'chat session update');
+    }
 
     sendEvent('done', {
       sessionId,
       userMessageId: userMsgId,
       messageId: assistantMsgId,
       sources,
-      usage: getUserUsageSummary(userId),
+      usage: await getUserUsageSummary(userId),
     });
     res.end();
   } catch (err) {
@@ -1483,42 +1744,58 @@ function serializeQuizRow(row: QuizRow) {
   };
 }
 
-app.get('/api/quizzes', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const rows = db
-    .prepare(
-      `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
-              questions_json, answers_json, score, completed_at, created_at
-       FROM quizzes
-       WHERE user_id = ?
-       ORDER BY created_at DESC`
-    )
-    .all(req.user!.id) as QuizRow[];
+app.get('/api/quizzes', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const supabase = requireSupabaseAdmin();
+    const { data, error } = await supabase
+      .from('quizzes')
+      .select(
+        'id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at'
+      )
+      .eq('user_id', req.user!.id)
+      .order('created_at', { ascending: false });
 
-  res.json({ quizzes: rows.map(serializeQuizRow) });
+    if (error) throw classifySupabaseError(error, 'quizzes lookup');
+
+    const rows = (data ?? []) as QuizRow[];
+    res.json({ quizzes: rows.map(serializeQuizRow) });
+  } catch (err) {
+    console.error('[Quizzes] List failed:', err);
+    sendDbOrServerError(res, err, 'Failed to load quizzes.');
+  }
 });
 
-app.get('/api/quizzes/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const quizId = String(req.params.id);
-  if (!isSafeId(quizId)) {
-    res.status(400).json({ error: 'Invalid quiz identifier.' });
-    return;
+app.get('/api/quizzes/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const quizId = String(req.params.id);
+    if (!isSafeId(quizId)) {
+      res.status(400).json({ error: 'Invalid quiz identifier.' });
+      return;
+    }
+
+    const supabase = requireSupabaseAdmin();
+    const { data, error } = await supabase
+      .from('quizzes')
+      .select(
+        'id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at'
+      )
+      .eq('id', quizId)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
+
+    if (error) throw classifySupabaseError(error, 'quiz lookup');
+
+    const row = data as QuizRow | null;
+    if (!row) {
+      res.status(404).json({ error: 'Quiz not found.' });
+      return;
+    }
+
+    res.json({ quiz: serializeQuizRow(row) });
+  } catch (err) {
+    console.error('[Quizzes] Detail failed:', err);
+    sendDbOrServerError(res, err, 'Failed to load quiz.');
   }
-
-  const row = db
-    .prepare(
-      `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
-              questions_json, answers_json, score, completed_at, created_at
-       FROM quizzes
-       WHERE id = ? AND user_id = ?`
-    )
-    .get(quizId, req.user!.id) as QuizRow | undefined;
-
-  if (!row) {
-    res.status(404).json({ error: 'Quiz not found.' });
-    return;
-  }
-
-  res.json({ quiz: serializeQuizRow(row) });
 });
 
 const activeQuizGenerations = new Set<string>();
@@ -1570,10 +1847,17 @@ app.post('/api/quizzes/generate', requireAuth, async (req: AuthenticatedRequest,
   let streamOpened = false;
 
   try {
-    const doc = db
-      .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
-      .get(documentId, userId) as { id: string; title: string } | undefined;
+    const supabase = requireSupabaseAdmin();
+    const { data: docData, error: docErr } = await supabase
+      .from('documents')
+      .select('id, title')
+      .eq('id', documentId)
+      .eq('user_id', userId)
+      .maybeSingle();
 
+    if (docErr) throw classifySupabaseError(docErr, 'document lookup');
+
+    const doc = docData as { id: string; title: string } | null;
     if (!doc) {
       console.warn(`[Quiz] Document verification failed (documentId=${documentId}).`);
       res.status(404).json({ error: 'Selected document not found.' });
@@ -1636,27 +1920,32 @@ app.post('/api/quizzes/generate', requireAuth, async (req: AuthenticatedRequest,
     const quizId = crypto.randomUUID();
     const createdAt = new Date().toISOString();
 
-    db.prepare(
-      `INSERT INTO quizzes (id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at)
-       VALUES (?, ?, ?, ?, ?, 'standard', ?, ?, NULL, NULL, NULL, ?)`
-    ).run(
-      quizId,
-      userId,
-      documentId,
-      doc.title,
-      difficulty,
-      questions.length,
-      JSON.stringify(questions),
-      createdAt
-    );
-
-    const createdRow = db
-      .prepare(
-        `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
-                questions_json, answers_json, score, completed_at, created_at
-         FROM quizzes WHERE id = ?`
+    const { data: createdData, error: insertQuizErr } = await supabase
+      .from('quizzes')
+      .insert({
+        id: quizId,
+        user_id: userId,
+        document_id: documentId,
+        document_title: doc.title,
+        difficulty,
+        quiz_mode: 'standard',
+        question_count: questions.length,
+        questions_json: JSON.stringify(questions),
+        answers_json: null,
+        score: null,
+        completed_at: null,
+        created_at: createdAt,
+      })
+      .select(
+        'id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at'
       )
-      .get(quizId) as QuizRow;
+      .single();
+
+    if (insertQuizErr) {
+      throw classifySupabaseError(insertQuizErr, 'quiz insert');
+    }
+
+    const createdRow = createdData as QuizRow;
 
     console.info(
       `[Quiz] Quiz saved successfully (quizId=${quizId}, questionCount=${questions.length}).`
@@ -1734,10 +2023,17 @@ app.post('/api/quizzes/weak-areas', requireAuth, async (req: AuthenticatedReques
   let streamOpened = false;
 
   try {
-    const doc = db
-      .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
-      .get(documentId, userId) as { id: string; title: string } | undefined;
+    const supabase = requireSupabaseAdmin();
+    const { data: docData, error: docErr } = await supabase
+      .from('documents')
+      .select('id, title')
+      .eq('id', documentId)
+      .eq('user_id', userId)
+      .maybeSingle();
 
+    if (docErr) throw classifySupabaseError(docErr, 'document lookup');
+
+    const doc = docData as { id: string; title: string } | null;
     if (!doc) {
       res.status(404).json({ error: 'Selected document not found.' });
       return;
@@ -1770,15 +2066,24 @@ app.post('/api/quizzes/weak-areas', requireAuth, async (req: AuthenticatedReques
     }
 
     if (missedItems.length < 12) {
-      const completedQuizRows = db
-        .prepare(
-          `SELECT questions_json, answers_json
-           FROM quizzes
-           WHERE user_id = ? AND document_id = ? AND completed_at IS NOT NULL AND answers_json IS NOT NULL
-           ORDER BY completed_at DESC
-           LIMIT 15`
-        )
-        .all(userId, documentId) as Array<{ questions_json: string; answers_json: string }>;
+      const { data: completedData, error: completedErr } = await supabase
+        .from('quizzes')
+        .select('questions_json, answers_json')
+        .eq('user_id', userId)
+        .eq('document_id', documentId)
+        .not('completed_at', 'is', null)
+        .not('answers_json', 'is', null)
+        .order('completed_at', { ascending: false })
+        .limit(15);
+
+      if (completedErr) {
+        throw classifySupabaseError(completedErr, 'completed quizzes lookup');
+      }
+
+      const completedQuizRows = (completedData ?? []) as Array<{
+        questions_json: string;
+        answers_json: string;
+      }>;
 
       for (const qRow of completedQuizRows) {
         const qs = JSON.parse(qRow.questions_json) as GeneratedQuizQuestion[];
@@ -1874,27 +2179,32 @@ app.post('/api/quizzes/weak-areas', requireAuth, async (req: AuthenticatedReques
 
     const quizId = crypto.randomUUID();
     const createdAt = new Date().toISOString();
-    db.prepare(
-      `INSERT INTO quizzes (id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at)
-       VALUES (?, ?, ?, ?, ?, 'weak_areas', ?, ?, NULL, NULL, NULL, ?)`
-    ).run(
-      quizId,
-      userId,
-      documentId,
-      doc.title,
-      difficulty,
-      questions.length,
-      JSON.stringify(questions),
-      createdAt
-    );
-
-    const createdRow = db
-      .prepare(
-        `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
-                questions_json, answers_json, score, completed_at, created_at
-         FROM quizzes WHERE id = ?`
+    const { data: createdData, error: insertQuizErr } = await supabase
+      .from('quizzes')
+      .insert({
+        id: quizId,
+        user_id: userId,
+        document_id: documentId,
+        document_title: doc.title,
+        difficulty,
+        quiz_mode: 'weak_areas',
+        question_count: questions.length,
+        questions_json: JSON.stringify(questions),
+        answers_json: null,
+        score: null,
+        completed_at: null,
+        created_at: createdAt,
+      })
+      .select(
+        'id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at'
       )
-      .get(quizId) as QuizRow;
+      .single();
+
+    if (insertQuizErr) {
+      throw classifySupabaseError(insertQuizErr, 'weak-area quiz insert');
+    }
+
+    const createdRow = createdData as QuizRow;
 
     const serialized = serializeQuizRow(createdRow);
     if (streamOpened) {
@@ -1927,7 +2237,7 @@ app.post('/api/quizzes/weak-areas', requireAuth, async (req: AuthenticatedReques
   }
 });
 
-app.post('/api/quizzes/:id/submit', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+app.post('/api/quizzes/:id/submit', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const quizId = String(req.params.id);
     if (!isSafeId(quizId)) {
@@ -1935,14 +2245,19 @@ app.post('/api/quizzes/:id/submit', requireAuth, (req: AuthenticatedRequest, res
       return;
     }
 
-    const row = db
-      .prepare(
-        `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
-                questions_json, answers_json, score, completed_at, created_at
-         FROM quizzes WHERE id = ? AND user_id = ?`
+    const supabase = requireSupabaseAdmin();
+    const { data: rowData, error: rowErr } = await supabase
+      .from('quizzes')
+      .select(
+        'id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at'
       )
-      .get(quizId, req.user!.id) as QuizRow | undefined;
+      .eq('id', quizId)
+      .eq('user_id', req.user!.id)
+      .maybeSingle();
 
+    if (rowErr) throw classifySupabaseError(rowErr, 'quiz lookup');
+
+    const row = rowData as QuizRow | null;
     if (!row) {
       res.status(404).json({ error: 'Quiz not found.' });
       return;
@@ -1963,113 +2278,161 @@ app.post('/api/quizzes/:id/submit', requireAuth, (req: AuthenticatedRequest, res
     }
 
     const completedAt = new Date().toISOString();
-    db.prepare(
-      `UPDATE quizzes SET answers_json = ?, score = ?, completed_at = ? WHERE id = ? AND user_id = ?`
-    ).run(JSON.stringify(normalizedAnswers), score, completedAt, quizId, req.user!.id);
-
-    const updated = db
-      .prepare(
-        `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
-                questions_json, answers_json, score, completed_at, created_at
-         FROM quizzes WHERE id = ?`
+    const { data: updatedData, error: updateErr } = await supabase
+      .from('quizzes')
+      .update({
+        answers_json: JSON.stringify(normalizedAnswers),
+        score,
+        completed_at: completedAt,
+      })
+      .eq('id', quizId)
+      .eq('user_id', req.user!.id)
+      .select(
+        'id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at'
       )
-      .get(quizId) as QuizRow;
+      .single();
 
-    res.json({ quiz: serializeQuizRow(updated) });
+    if (updateErr) throw classifySupabaseError(updateErr, 'quiz submit');
+
+    res.json({ quiz: serializeQuizRow(updatedData as QuizRow) });
   } catch (err) {
     console.error('Quiz submit error:', err);
-    res.status(500).json({ error: 'Failed to grade quiz.' });
+    sendDbOrServerError(res, err, 'Failed to grade quiz.');
   }
 });
 
-app.delete('/api/quizzes/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const quizId = String(req.params.id);
-  if (!isSafeId(quizId)) {
-    res.status(400).json({ error: 'Invalid quiz identifier.' });
-    return;
+app.delete('/api/quizzes/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const quizId = String(req.params.id);
+    if (!isSafeId(quizId)) {
+      res.status(400).json({ error: 'Invalid quiz identifier.' });
+      return;
+    }
+
+    const supabase = requireSupabaseAdmin();
+    const { data, error } = await supabase
+      .from('quizzes')
+      .delete()
+      .eq('id', quizId)
+      .eq('user_id', req.user!.id)
+      .select('id');
+
+    if (error) throw classifySupabaseError(error, 'quiz delete');
+
+    if (!data || data.length === 0) {
+      res.status(404).json({ error: 'Quiz not found.' });
+      return;
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Quiz delete error:', err);
+    sendDbOrServerError(res, err, 'Failed to delete quiz.');
   }
-
-  const result = db
-    .prepare('DELETE FROM quizzes WHERE id = ? AND user_id = ?')
-    .run(quizId, req.user!.id);
-
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'Quiz not found.' });
-    return;
-  }
-
-  res.json({ ok: true });
 });
 
 // ---------- History / Dashboard Overview ----------
 
-app.get('/api/history/overview', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const userId = req.user!.id;
+app.get('/api/history/overview', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const supabase = requireSupabaseAdmin();
 
-  const documents = db
-    .prepare(
-      `SELECT id, title, filename, file_type, file_size, page_count, chunk_count, created_at
-       FROM documents WHERE user_id = ? ORDER BY created_at DESC`
-    )
-    .all(userId);
-
-  const chats = db
-    .prepare(
-      `SELECT cs.id,
-              COALESCE(cs.document_id, 'all_documents') AS document_id,
-              cs.search_all, cs.title, cs.created_at, cs.updated_at,
-              COALESCE(d.title, 'All Documents') AS document_title,
-              (SELECT COUNT(*) FROM chat_messages cm WHERE cm.session_id = cs.id) AS message_count
-       FROM chat_sessions cs
-       LEFT JOIN documents d ON d.id = cs.document_id
-       WHERE cs.user_id = ?
-       ORDER BY cs.updated_at DESC`
-    )
-    .all(userId);
-
-  const quizRows = db
-    .prepare(
-      `SELECT id, user_id, document_id, document_title, difficulty, quiz_mode, question_count,
-              questions_json, answers_json, score, completed_at, created_at
-       FROM quizzes WHERE user_id = ? ORDER BY created_at DESC`
-    )
-    .all(userId) as QuizRow[];
-
-  const quizzes = quizRows.map(serializeQuizRow);
-  const completedQuizzes = quizzes
-    .filter((q) => q.score !== null && q.completed_at !== null)
-    .sort((a, b) => (a.completed_at! < b.completed_at! ? -1 : 1));
-
-  const scoreHistory = completedQuizzes.map((q) => ({
-    id: q.id,
-    documentTitle: q.document_title,
-    difficulty: q.difficulty,
-    score: q.score!,
-    total: q.question_count,
-    percentage: Math.round((q.score! / Math.max(1, q.question_count)) * 100),
-    completedAt: q.completed_at!,
-  }));
-
-  const averageScorePercent =
-    scoreHistory.length > 0
-      ? Math.round(
-          scoreHistory.reduce((acc, item) => acc + item.percentage, 0) / scoreHistory.length
+    const [docsRes, sessionsRes, msgsRes, quizzesRes] = await Promise.all([
+      supabase
+        .from('documents')
+        .select('id, title, filename, file_type, file_size, page_count, chunk_count, created_at')
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false }),
+      supabase
+        .from('chat_sessions')
+        .select('id, document_id, search_all, title, created_at, updated_at')
+        .eq('user_id', userId)
+        .order('updated_at', { ascending: false }),
+      supabase
+        .from('chat_messages')
+        .select('session_id')
+        .eq('user_id', userId),
+      supabase
+        .from('quizzes')
+        .select(
+          'id, user_id, document_id, document_title, difficulty, quiz_mode, question_count, questions_json, answers_json, score, completed_at, created_at'
         )
-      : null;
+        .eq('user_id', userId)
+        .order('created_at', { ascending: false }),
+    ]);
 
-  res.json({
-    stats: {
-      documentCount: documents.length,
-      chatCount: chats.length,
-      quizCount: quizzes.length,
-      completedQuizCount: completedQuizzes.length,
-      averageScorePercent,
-    },
-    scoreHistory,
-    documents,
-    chats,
-    quizzes,
-  });
+    if (docsRes.error) throw classifySupabaseError(docsRes.error, 'documents lookup');
+    if (sessionsRes.error) throw classifySupabaseError(sessionsRes.error, 'chat sessions lookup');
+    if (msgsRes.error) throw classifySupabaseError(msgsRes.error, 'chat messages lookup');
+    if (quizzesRes.error) throw classifySupabaseError(quizzesRes.error, 'quizzes lookup');
+
+    const documents = (docsRes.data ?? []) as Array<Omit<DocumentRow, 'user_id'>>;
+    const docTitleMap = new Map<string, string>();
+    for (const d of documents) {
+      docTitleMap.set(d.id, d.title);
+    }
+
+    const msgCountMap = new Map<string, number>();
+    for (const m of (msgsRes.data ?? []) as Array<{ session_id: string }>) {
+      msgCountMap.set(m.session_id, (msgCountMap.get(m.session_id) ?? 0) + 1);
+    }
+
+    const chats = ((sessionsRes.data ?? []) as Array<Omit<ChatSessionRow, 'user_id'>>).map(
+      (cs) => ({
+        id: cs.id,
+        document_id: cs.document_id ?? 'all_documents',
+        search_all: cs.search_all ? 1 : 0,
+        title: cs.title,
+        created_at: cs.created_at,
+        updated_at: cs.updated_at,
+        document_title: cs.document_id
+          ? docTitleMap.get(cs.document_id) ?? 'All Documents'
+          : 'All Documents',
+        message_count: msgCountMap.get(cs.id) ?? 0,
+      })
+    );
+
+    const quizRows = (quizzesRes.data ?? []) as QuizRow[];
+    const quizzes = quizRows.map(serializeQuizRow);
+    const completedQuizzes = quizzes
+      .filter((q) => q.score !== null && q.completed_at !== null)
+      .sort((a, b) => (a.completed_at! < b.completed_at! ? -1 : 1));
+
+    const scoreHistory = completedQuizzes.map((q) => ({
+      id: q.id,
+      documentTitle: q.document_title,
+      difficulty: q.difficulty,
+      score: q.score!,
+      total: q.question_count,
+      percentage: Math.round((q.score! / Math.max(1, q.question_count)) * 100),
+      completedAt: q.completed_at!,
+    }));
+
+    const averageScorePercent =
+      scoreHistory.length > 0
+        ? Math.round(
+            scoreHistory.reduce((acc, item) => acc + item.percentage, 0) / scoreHistory.length
+          )
+        : null;
+
+    res.json({
+      stats: {
+        documentCount: documents.length,
+        chatCount: chats.length,
+        quizCount: quizzes.length,
+        completedQuizCount: completedQuizzes.length,
+        averageScorePercent,
+      },
+      scoreHistory,
+      documents,
+      chats,
+      quizzes,
+    });
+  } catch (err) {
+    console.error('[History] Overview failed:', err);
+    sendDbOrServerError(res, err, 'Failed to load study history.');
+  }
 });
 
 // ---------- RAG Evaluation Routes ----------
@@ -2090,42 +2453,39 @@ function serializeEvaluationRunRow(row: EvaluationRunRow) {
   };
 }
 
-app.get('/api/evaluations', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const userId = req.user!.id;
-  const documentIdFilter = sanitizeSingleLine(req.query?.documentId, 128);
+app.get('/api/evaluations', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const documentIdFilter = sanitizeSingleLine(req.query?.documentId, 128);
 
-  if (documentIdFilter && !isSafeId(documentIdFilter)) {
-    res.status(400).json({ error: 'Invalid document identifier.' });
-    return;
+    if (documentIdFilter && !isSafeId(documentIdFilter)) {
+      res.status(400).json({ error: 'Invalid document identifier.' });
+      return;
+    }
+
+    const supabase = requireSupabaseAdmin();
+    let query = supabase
+      .from('evaluation_runs')
+      .select(
+        'id, user_id, document_id, document_title, label, total_questions, correct_count, partly_correct_count, wrong_count, accuracy_percent, results_json, created_at'
+      )
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(50);
+
+    if (documentIdFilter) {
+      query = query.eq('document_id', documentIdFilter);
+    }
+
+    const { data, error } = await query;
+    if (error) throw classifySupabaseError(error, 'evaluation runs lookup');
+
+    const rows = (data ?? []) as EvaluationRunRow[];
+    res.json({ runs: rows.map(serializeEvaluationRunRow) });
+  } catch (err) {
+    console.error('[Evaluation] List failed:', err);
+    sendDbOrServerError(res, err, 'Failed to load evaluation runs.');
   }
-
-  const rows = (
-    documentIdFilter
-      ? db
-          .prepare(
-            `SELECT id, user_id, document_id, document_title, label, total_questions,
-                    correct_count, partly_correct_count, wrong_count, accuracy_percent,
-                    results_json, created_at
-             FROM evaluation_runs
-             WHERE user_id = ? AND document_id = ?
-             ORDER BY created_at DESC
-             LIMIT 50`
-          )
-          .all(userId, documentIdFilter)
-      : db
-          .prepare(
-            `SELECT id, user_id, document_id, document_title, label, total_questions,
-                    correct_count, partly_correct_count, wrong_count, accuracy_percent,
-                    results_json, created_at
-             FROM evaluation_runs
-             WHERE user_id = ?
-             ORDER BY created_at DESC
-             LIMIT 50`
-          )
-          .all(userId)
-  ) as EvaluationRunRow[];
-
-  res.json({ runs: rows.map(serializeEvaluationRunRow) });
 });
 
 const activeEvaluations = new Set<string>();
@@ -2171,33 +2531,49 @@ app.post('/api/evaluations/run', requireAuth, async (req: AuthenticatedRequest, 
     return;
   }
 
-  const doc = db
-    .prepare('SELECT id, title FROM documents WHERE id = ? AND user_id = ?')
-    .get(documentId, userId) as { id: string; title: string } | undefined;
-
-  if (!doc) {
-    res.status(404).json({ error: 'Selected document not found.' });
-    return;
-  }
-
+  let supabase;
+  let doc: { id: string; title: string } | null = null;
   let chunkCount = 0;
+  let label = rawLabel;
+
   try {
+    supabase = requireSupabaseAdmin();
+    const { data: docData, error: docErr } = await supabase
+      .from('documents')
+      .select('id, title')
+      .eq('id', documentId)
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (docErr) throw classifySupabaseError(docErr, 'document lookup');
+
+    doc = docData as { id: string; title: string } | null;
+    if (!doc) {
+      res.status(404).json({ error: 'Selected document not found.' });
+      return;
+    }
+
     chunkCount = await getDocumentChunkCountForUser(userId, documentId);
+
+    if (chunkCount === 0) {
+      res.status(400).json({ error: 'Selected document has no indexed text chunks.' });
+      return;
+    }
+
+    if (!label) {
+      const { count, error: countErr } = await supabase
+        .from('evaluation_runs')
+        .select('id', { count: 'exact', head: true })
+        .eq('user_id', userId)
+        .eq('document_id', documentId);
+      if (countErr) throw classifySupabaseError(countErr, 'evaluation run count lookup');
+      label = `Run v${(count ?? 0) + 1}`;
+    }
   } catch (err) {
-    const status = err instanceof SupabaseVectorError ? err.statusCode : 500;
-    res.status(status).json({ error: formatErrorMessage(err) });
+    console.error('[Evaluation] Pre-run setup failed:', err);
+    sendDbOrServerError(res, err, 'Failed to start evaluation run.');
     return;
   }
-
-  if (chunkCount === 0) {
-    res.status(400).json({ error: 'Selected document has no indexed text chunks.' });
-    return;
-  }
-
-  const existingCountRow = db
-    .prepare('SELECT COUNT(*) AS cnt FROM evaluation_runs WHERE user_id = ? AND document_id = ?')
-    .get(userId, documentId) as { cnt: number };
-  const label = rawLabel || `Run v${(existingCountRow?.cnt ?? 0) + 1}`;
 
   activeEvaluations.add(userId);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -2314,35 +2690,32 @@ app.post('/api/evaluations/run', requireAuth, async (req: AuthenticatedRequest, 
     const runId = crypto.randomUUID();
     const createdAt = new Date().toISOString();
 
-    db.prepare(
-      `INSERT INTO evaluation_runs (
-         id, user_id, document_id, document_title, label, total_questions,
-         correct_count, partly_correct_count, wrong_count, accuracy_percent,
-         results_json, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      runId,
-      userId,
-      documentId,
-      doc.title,
-      label,
-      cleanItems.length,
-      correctCount,
-      partlyCorrectCount,
-      wrongCount,
-      accuracyPercent,
-      JSON.stringify(results),
-      createdAt
-    );
-
-    const savedRow = db
-      .prepare(
-        `SELECT id, user_id, document_id, document_title, label, total_questions,
-                correct_count, partly_correct_count, wrong_count, accuracy_percent,
-                results_json, created_at
-         FROM evaluation_runs WHERE id = ?`
+    const { data: savedData, error: saveEvalErr } = await supabase
+      .from('evaluation_runs')
+      .insert({
+        id: runId,
+        user_id: userId,
+        document_id: documentId,
+        document_title: doc.title,
+        label,
+        total_questions: cleanItems.length,
+        correct_count: correctCount,
+        partly_correct_count: partlyCorrectCount,
+        wrong_count: wrongCount,
+        accuracy_percent: accuracyPercent,
+        results_json: JSON.stringify(results),
+        created_at: createdAt,
+      })
+      .select(
+        'id, user_id, document_id, document_title, label, total_questions, correct_count, partly_correct_count, wrong_count, accuracy_percent, results_json, created_at'
       )
-      .get(runId) as EvaluationRunRow;
+      .single();
+
+    if (saveEvalErr) {
+      throw classifySupabaseError(saveEvalErr, 'evaluation run save');
+    }
+
+    const savedRow = savedData as EvaluationRunRow;
 
     sendEvent('done', { run: serializeEvaluationRunRow(savedRow) });
     res.end();
@@ -2362,23 +2735,34 @@ app.post('/api/evaluations/run', requireAuth, async (req: AuthenticatedRequest, 
   }
 });
 
-app.delete('/api/evaluations/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  const runId = String(req.params.id);
-  if (!isSafeId(runId)) {
-    res.status(400).json({ error: 'Invalid evaluation run identifier.' });
-    return;
+app.delete('/api/evaluations/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const runId = String(req.params.id);
+    if (!isSafeId(runId)) {
+      res.status(400).json({ error: 'Invalid evaluation run identifier.' });
+      return;
+    }
+
+    const supabase = requireSupabaseAdmin();
+    const { data, error } = await supabase
+      .from('evaluation_runs')
+      .delete()
+      .eq('id', runId)
+      .eq('user_id', req.user!.id)
+      .select('id');
+
+    if (error) throw classifySupabaseError(error, 'evaluation run delete');
+
+    if (!data || data.length === 0) {
+      res.status(404).json({ error: 'Evaluation run not found.' });
+      return;
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[Evaluation] Delete failed:', err);
+    sendDbOrServerError(res, err, 'Failed to delete evaluation run.');
   }
-
-  const result = db
-    .prepare('DELETE FROM evaluation_runs WHERE id = ? AND user_id = ?')
-    .run(runId, req.user!.id);
-
-  if (result.changes === 0) {
-    res.status(404).json({ error: 'Evaluation run not found.' });
-    return;
-  }
-
-  res.json({ ok: true });
 });
 
 // Keep API 404s JSON rather than falling through to SPA HTML

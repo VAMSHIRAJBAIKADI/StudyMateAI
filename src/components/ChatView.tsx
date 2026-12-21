@@ -346,7 +346,7 @@ export function ChatView({
           },
           totalMessageCount: priorCount + 2,
         }).catch(() => {
-          // Non-blocking; SQLite session already persisted
+          // Non-blocking; session already persisted on backend
         });
       } else {
         onUsageUpdated?.();

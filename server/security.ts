@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import path from 'path';
-import { db } from './db.ts';
+import { classifySupabaseError, requireSupabaseAdmin } from './supabase.ts';
 
 export const MAX_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MB
 export const QUESTIONS_LIMIT_PER_HOUR = 30;
@@ -183,36 +183,52 @@ function formatWaitDuration(ms: number): string {
   return `${hours} hour${hours === 1 ? '' : 's'}`;
 }
 
-export function pruneExpiredUsageEvents(userId: string, nowMs = Date.now()): void {
+export async function pruneExpiredUsageEvents(
+  userId: string,
+  nowMs = Date.now()
+): Promise<void> {
+  const supabase = requireSupabaseAdmin();
   const oldestRetainedMs = nowMs - UPLOADS_WINDOW_MS;
-  db.prepare(`DELETE FROM usage_events WHERE user_id = ? AND created_at_ms < ?`).run(
-    userId,
-    oldestRetainedMs
-  );
+  const { error } = await supabase
+    .from('usage_events')
+    .delete()
+    .eq('user_id', userId)
+    .lt('created_at_ms', oldestRetainedMs);
+
+  if (error) {
+    throw classifySupabaseError(error, 'usage event cleanup');
+  }
 }
 
-export function checkRateLimit(
+export async function checkRateLimit(
   userId: string,
   eventType: UsageEventType,
   nowMs = Date.now()
-): RateLimitWindowStatus {
+): Promise<RateLimitWindowStatus> {
+  const supabase = requireSupabaseAdmin();
   const limit = eventType === 'question' ? QUESTIONS_LIMIT_PER_HOUR : UPLOADS_LIMIT_PER_DAY;
   const windowMs = eventType === 'question' ? QUESTIONS_WINDOW_MS : UPLOADS_WINDOW_MS;
   const windowStart = nowMs - windowMs;
 
-  const rows = db
-    .prepare(
-      `SELECT created_at_ms
-       FROM usage_events
-       WHERE user_id = ? AND event_type = ? AND created_at_ms >= ?
-       ORDER BY created_at_ms ASC`
-    )
-    .all(userId, eventType, windowStart) as Array<{ created_at_ms: number }>;
+  const { data, error } = await supabase
+    .from('usage_events')
+    .select('created_at_ms')
+    .eq('user_id', userId)
+    .eq('event_type', eventType)
+    .gte('created_at_ms', windowStart)
+    .order('created_at_ms', { ascending: true });
 
+  if (error) {
+    throw classifySupabaseError(error, 'rate limit check');
+  }
+
+  const rows = (data ?? []) as Array<{ created_at_ms: number | string }>;
   const used = rows.length;
   const remaining = Math.max(0, limit - used);
-  const oldestMs = rows[0]?.created_at_ms;
-  const resetMs = typeof oldestMs === 'number' ? oldestMs + windowMs : null;
+  const rawOldest = rows[0]?.created_at_ms;
+  const oldestMs =
+    rawOldest !== undefined && rawOldest !== null ? Number(rawOldest) : NaN;
+  const resetMs = Number.isFinite(oldestMs) ? oldestMs + windowMs : null;
   const resetAt = resetMs !== null ? new Date(resetMs).toISOString() : null;
 
   if (used >= limit && resetMs !== null) {
@@ -244,21 +260,35 @@ export function checkRateLimit(
   };
 }
 
-export function recordUsageEvent(
+export async function recordUsageEvent(
   userId: string,
   eventType: UsageEventType,
   nowMs = Date.now()
-): void {
-  pruneExpiredUsageEvents(userId, nowMs);
-  db.prepare(
-    `INSERT INTO usage_events (id, user_id, event_type, created_at_ms) VALUES (?, ?, ?, ?)`
-  ).run(crypto.randomUUID(), userId, eventType, nowMs);
+): Promise<void> {
+  const supabase = requireSupabaseAdmin();
+  await pruneExpiredUsageEvents(userId, nowMs);
+
+  const { error } = await supabase.from('usage_events').insert({
+    id: crypto.randomUUID(),
+    user_id: userId,
+    event_type: eventType,
+    created_at_ms: nowMs,
+  });
+
+  if (error) {
+    throw classifySupabaseError(error, 'usage event insert');
+  }
 }
 
-export function getUserUsageSummary(userId: string, nowMs = Date.now()): UserUsageSummary {
-  pruneExpiredUsageEvents(userId, nowMs);
-  const qStatus = checkRateLimit(userId, 'question', nowMs);
-  const uStatus = checkRateLimit(userId, 'upload', nowMs);
+export async function getUserUsageSummary(
+  userId: string,
+  nowMs = Date.now()
+): Promise<UserUsageSummary> {
+  await pruneExpiredUsageEvents(userId, nowMs);
+  const [qStatus, uStatus] = await Promise.all([
+    checkRateLimit(userId, 'question', nowMs),
+    checkRateLimit(userId, 'upload', nowMs),
+  ]);
 
   return {
     questions: {

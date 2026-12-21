@@ -4,7 +4,7 @@ import path from 'path';
 import type { NextFunction, Request, Response } from 'express';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth as getAdminAuth } from 'firebase-admin/auth';
-import { db } from './db.ts';
+import { classifySupabaseError, requireSupabaseAdmin, SupabaseVectorError } from './supabase.ts';
 
 function getFirebaseProjectId(): string | null {
   const fromEnv = process.env.FIREBASE_PROJECT_ID?.trim();
@@ -35,77 +35,73 @@ export function isFirebaseAuthConfigured(): boolean {
   return Boolean(adminApp);
 }
 
-function ensureSqliteUser(user: { id: string; name: string; email: string }): void {
-  const existingById = db
-    .prepare('SELECT id, name, email FROM users WHERE id = ?')
-    .get(user.id) as { id: string; name: string; email: string } | undefined;
+async function ensureSupabaseUser(user: {
+  id: string;
+  name: string;
+  email: string;
+}): Promise<void> {
+  const supabase = requireSupabaseAdmin();
+
+  const { data: existingById, error: byIdError } = await supabase
+    .from('users')
+    .select('id, name, email')
+    .eq('id', user.id)
+    .maybeSingle();
+
+  if (byIdError) {
+    throw classifySupabaseError(byIdError, 'user lookup');
+  }
 
   if (existingById) {
     if (existingById.name !== user.name || existingById.email !== user.email) {
-      db.prepare('UPDATE users SET name = ?, email = ? WHERE id = ?').run(
-        user.name,
-        user.email,
-        user.id
-      );
+      const { error: updateError } = await supabase
+        .from('users')
+        .update({ name: user.name, email: user.email })
+        .eq('id', user.id);
+
+      if (updateError) {
+        throw classifySupabaseError(updateError, 'user update');
+      }
     }
     return;
   }
 
-  const existingByEmail = db
-    .prepare('SELECT id FROM users WHERE email = ?')
-    .get(user.email) as { id: string } | undefined;
+  const { data: existingByEmail, error: byEmailError } = await supabase
+    .from('users')
+    .select('id')
+    .eq('email', user.email)
+    .maybeSingle();
 
-  if (existingByEmail) {
-    // Reconcile pre-existing email row with Firebase UID
-    const tx = db.transaction(() => {
-      db.prepare('UPDATE users SET email = ? WHERE id = ?').run(
-        `migrated-${existingByEmail.id}-${user.email}`,
-        existingByEmail.id
-      );
-      db.prepare(
-        'INSERT INTO users (id, name, email, password_hash, created_at) VALUES (?, ?, ?, ?, ?)'
-      ).run(user.id, user.name, user.email, 'firebase-auth', new Date().toISOString());
-      db.prepare('UPDATE documents SET user_id = ? WHERE user_id = ?').run(
-        user.id,
-        existingByEmail.id
-      );
-      db.prepare('UPDATE document_chunks SET user_id = ? WHERE user_id = ?').run(
-        user.id,
-        existingByEmail.id
-      );
-      db.prepare('UPDATE chat_sessions SET user_id = ? WHERE user_id = ?').run(
-        user.id,
-        existingByEmail.id
-      );
-      db.prepare('UPDATE chat_messages SET user_id = ? WHERE user_id = ?').run(
-        user.id,
-        existingByEmail.id
-      );
-      db.prepare('UPDATE quizzes SET user_id = ? WHERE user_id = ?').run(
-        user.id,
-        existingByEmail.id
-      );
-      db.prepare('UPDATE usage_events SET user_id = ? WHERE user_id = ?').run(
-        user.id,
-        existingByEmail.id
-      );
-      db.prepare('UPDATE document_summaries SET user_id = ? WHERE user_id = ?').run(
-        user.id,
-        existingByEmail.id
-      );
-      db.prepare('UPDATE evaluation_runs SET user_id = ? WHERE user_id = ?').run(
-        user.id,
-        existingByEmail.id
-      );
-      db.prepare('DELETE FROM users WHERE id = ?').run(existingByEmail.id);
+  if (byEmailError) {
+    throw classifySupabaseError(byEmailError, 'user email lookup');
+  }
+
+  if (existingByEmail && existingByEmail.id !== user.id) {
+    // Atomically reconcile pre-existing email row with Firebase UID in PostgreSQL.
+    const { error: rpcError } = await supabase.rpc('reconcile_user_uid', {
+      p_old_id: existingByEmail.id,
+      p_new_id: user.id,
+      p_name: user.name,
+      p_email: user.email,
     });
-    tx();
+
+    if (rpcError) {
+      throw classifySupabaseError(rpcError, 'user UID reconciliation');
+    }
     return;
   }
 
-  db.prepare(
-    'INSERT INTO users (id, name, email, password_hash, created_at) VALUES (?, ?, ?, ?, ?)'
-  ).run(user.id, user.name, user.email, 'firebase-auth', new Date().toISOString());
+  const { error: insertError } = await supabase.from('users').insert({
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    password_hash: 'firebase-auth',
+    created_at: new Date().toISOString(),
+  });
+
+  if (insertError && insertError.code !== '23505') {
+    throw classifySupabaseError(insertError, 'user insert');
+  }
 }
 
 const SESSION_SECRET =
@@ -315,6 +311,7 @@ export async function requireAuth(
   }
 
   if (adminApp && !usedCookie) {
+    let firebaseUser: AuthUser | null = null;
     try {
       const decoded = await getAdminAuth(adminApp).verifyIdToken(token);
       const email = (decoded.email || '').trim().toLowerCase();
@@ -322,18 +319,32 @@ export async function requireAuth(
         (typeof decoded.name === 'string' && decoded.name.trim()) ||
         email.split('@')[0] ||
         'Student';
-      const user: AuthUser = {
+      firebaseUser = {
         id: decoded.uid,
         name: name.slice(0, 80),
         email,
         emailVerified: Boolean(decoded.email_verified),
       };
-      ensureSqliteUser(user);
-      req.user = user;
-      next();
-      return;
     } catch {
       // Fall through to legacy HMAC check if token is not a Firebase ID token
+    }
+
+    if (firebaseUser) {
+      try {
+        await ensureSupabaseUser(firebaseUser);
+      } catch (err) {
+        const status = err instanceof SupabaseVectorError ? err.statusCode : 503;
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Database is temporarily unavailable. Please try again shortly.';
+        console.error('[Auth] Failed to sync Firebase user to Supabase:', err);
+        res.status(status).json({ error: message });
+        return;
+      }
+      req.user = firebaseUser;
+      next();
+      return;
     }
   }
 

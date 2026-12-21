@@ -23,8 +23,5 @@ services:
         value: "false"
       - key: SESSION_SECRET
         generateValue: true
-      # Optional: attach a Render Persistent Disk (paid Starter+ plan) mounted at
-      # /var/data and uncomment DATA_DIR so SQLite document/chat/usage tables survive restarts
-      # (vector chunks persist in Supabase PostgreSQL + pgvector):
-      # - key: DATA_DIR
-      #   value: /var/data
+      # Stateless on Render free tier: all backend tables & pgvector embeddings persist in Supabase
+      # PostgreSQL, and transient chunk uploads use OS temp storage (/tmp).

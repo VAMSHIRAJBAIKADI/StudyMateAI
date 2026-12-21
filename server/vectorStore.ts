@@ -1,11 +1,11 @@
 import crypto from 'crypto';
-import { db, type ChunkRow } from './db.ts';
+import type { DocumentRow } from './db.ts';
 import {
   classifySupabaseError,
   EMBEDDING_DIMENSIONS,
   formatPgvectorLiteral,
-  getSupabaseAdmin,
   isSupabaseConfigured,
+  requireSupabaseAdmin,
   SupabaseVectorError,
 } from './supabase.ts';
 
@@ -43,27 +43,6 @@ interface SupabaseMatchRow {
   similarity: number;
 }
 
-function cosineSimilarity(a: number[], b: number[]): number {
-  const len = Math.min(a.length, b.length);
-  if (len === 0) return 0;
-
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-
-  for (let i = 0; i < len; i++) {
-    const av = a[i] ?? 0;
-    const bv = b[i] ?? 0;
-    dot += av * bv;
-    normA += av * av;
-    normB += bv * bv;
-  }
-
-  const denom = Math.sqrt(normA) * Math.sqrt(normB);
-  if (denom === 0) return 0;
-  return dot / denom;
-}
-
 export interface DocumentInsertInput {
   id: string;
   userId: string;
@@ -81,10 +60,7 @@ function validateVectorRecords(records: VectorRecordInput[]): number {
     throw new Error('Cannot store empty vector record set.');
   }
   const expectedDim = records[0].embedding.length;
-  if (expectedDim === 0) {
-    throw new Error('Vector embedding dimensions must be greater than zero.');
-  }
-  if (isSupabaseConfigured() && expectedDim !== EMBEDDING_DIMENSIONS) {
+  if (expectedDim !== EMBEDDING_DIMENSIONS) {
     throw new SupabaseVectorError(
       `Embedding dimension mismatch: pgvector schema expects ${EMBEDDING_DIMENSIONS} dimensions, received ${expectedDim}.`,
       { statusCode: 400, code: 'VECTOR_DIMENSION_MISMATCH' }
@@ -121,10 +97,9 @@ async function insertChunksIntoSupabase(
   records: VectorRecordInput[],
   meta?: { documentTitle?: string; filename?: string }
 ): Promise<string[]> {
-  const supabase = getSupabaseAdmin();
-  if (!supabase) return [];
-
+  const supabase = requireSupabaseAdmin();
   const insertedIds: string[] = [];
+
   for (let i = 0; i < records.length; i += SUPABASE_INSERT_BATCH_SIZE) {
     const batch = records.slice(i, i + SUPABASE_INSERT_BATCH_SIZE);
     const payload = batch.map((item) => {
@@ -145,7 +120,6 @@ async function insertChunksIntoSupabase(
 
     const { error } = await supabase.from('document_chunks').insert(payload);
     if (error) {
-      // Best-effort cleanup of earlier batches for this document if a later batch fails
       const userId = records[0]?.userId;
       const documentId = records[0]?.documentId;
       if (userId && documentId && i > 0) {
@@ -155,7 +129,7 @@ async function insertChunksIntoSupabase(
           .eq('user_id', userId)
           .eq('document_id', documentId);
       }
-      throw classifySupabaseError(error, 'insert');
+      throw classifySupabaseError(error, 'chunk insert');
     }
   }
 
@@ -165,7 +139,7 @@ async function insertChunksIntoSupabase(
 export async function saveDocumentWithVectors(
   docInput: DocumentInsertInput,
   records: VectorRecordInput[]
-): Promise<void> {
+): Promise<DocumentRow> {
   if (records.length !== docInput.chunkCount) {
     throw new Error(
       `Vector count (${records.length}) does not match chunk count (${docInput.chunkCount}).`
@@ -173,104 +147,56 @@ export async function saveDocumentWithVectors(
   }
 
   const expectedDim = validateVectorRecords(records);
-  const supabase = getSupabaseAdmin();
-  let chunkIds: string[] = [];
+  const supabase = requireSupabaseAdmin();
 
-  if (supabase) {
-    chunkIds = await insertChunksIntoSupabase(records, {
+  const documentRow: DocumentRow = {
+    id: docInput.id,
+    user_id: docInput.userId,
+    title: docInput.title,
+    filename: docInput.filename,
+    file_type: docInput.fileType || 'pdf',
+    file_size: docInput.fileSize,
+    page_count: docInput.pageCount,
+    chunk_count: docInput.chunkCount,
+    created_at: docInput.createdAt,
+  };
+
+  const { error: docError } = await supabase.from('documents').insert(documentRow);
+  if (docError) {
+    throw classifySupabaseError(docError, 'document insert');
+  }
+
+  try {
+    await insertChunksIntoSupabase(records, {
       documentTitle: docInput.title,
       filename: docInput.filename,
     });
-  } else {
-    chunkIds = records.map(() => crypto.randomUUID());
-  }
-
-  const insertDocStmt = db.prepare(`
-    INSERT INTO documents (id, user_id, title, filename, file_type, file_size, page_count, chunk_count, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const insertChunkStmt = db.prepare(`
-    INSERT INTO document_chunks (id, user_id, document_id, page_number, chunk_index, content, embedding)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const saveAll = db.transaction(() => {
-    insertDocStmt.run(
-      docInput.id,
-      docInput.userId,
-      docInput.title,
-      docInput.filename,
-      docInput.fileType || 'pdf',
-      docInput.fileSize,
-      docInput.pageCount,
-      docInput.chunkCount,
-      docInput.createdAt
-    );
-
-    for (let i = 0; i < records.length; i++) {
-      const item = records[i];
-      const id = chunkIds[i] || crypto.randomUUID();
-      insertChunkStmt.run(
-        id,
-        item.userId,
-        item.documentId,
-        item.pageNumber,
-        item.chunkIndex,
-        item.content,
-        JSON.stringify(item.embedding)
-      );
-    }
-  });
-
-  try {
-    saveAll();
-  } catch (sqliteErr) {
-    if (supabase) {
-      await supabase
-        .from('document_chunks')
-        .delete()
-        .eq('user_id', docInput.userId)
-        .eq('document_id', docInput.id);
-    }
-    throw sqliteErr;
+  } catch (chunkErr) {
+    // Compensating rollback so we never leave an orphaned document row without chunks.
+    await supabase
+      .from('document_chunks')
+      .delete()
+      .eq('user_id', docInput.userId)
+      .eq('document_id', docInput.id);
+    await supabase
+      .from('documents')
+      .delete()
+      .eq('id', docInput.id)
+      .eq('user_id', docInput.userId);
+    throw chunkErr;
   }
 
   console.info(
-    `[VectorStore] Saved document=${docInput.id} with ${records.length} chunk-vector records (dimensions=${expectedDim}, backend=${supabase ? 'supabase-pgvector+sqlite' : 'sqlite'}).`
+    `[VectorStore] Saved document=${docInput.id} with ${records.length} chunk-vector records (dimensions=${expectedDim}, backend=supabase-pgvector).`
   );
+
+  return documentRow;
 }
 
 export async function upsertDocumentVectors(records: VectorRecordInput[]): Promise<void> {
   if (records.length === 0) return;
   validateVectorRecords(records);
-
-  const supabase = getSupabaseAdmin();
-  const chunkIds = supabase
-    ? await insertChunksIntoSupabase(records)
-    : records.map(() => crypto.randomUUID());
-
-  const insertStmt = db.prepare(`
-    INSERT INTO document_chunks (id, user_id, document_id, page_number, chunk_index, content, embedding)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const insertMany = db.transaction((items: VectorRecordInput[]) => {
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      insertStmt.run(
-        chunkIds[i] || crypto.randomUUID(),
-        item.userId,
-        item.documentId,
-        item.pageNumber,
-        item.chunkIndex,
-        item.content,
-        JSON.stringify(item.embedding)
-      );
-    }
-  });
-
-  insertMany(records);
+  await insertChunksIntoSupabase(records);
 }
 
 const BM25_STOPWORDS = new Set([
@@ -439,43 +365,13 @@ function fuseHybridCandidates(
   return combined.slice(0, topK);
 }
 
-interface ChunkWithDocRow extends ChunkRow {
-  document_title?: string;
-  filename?: string;
-}
-
-function rankHybridCandidates(
-  rows: ChunkWithDocRow[],
-  queryText: string,
-  queryEmbedding: number[],
-  topK: number
-): RetrievedChunk[] {
-  if (rows.length === 0) return [];
-  const candidates: HybridCandidateItem[] = rows.map((row) => {
-    const vector = JSON.parse(row.embedding) as number[];
-    return {
-      id: row.id,
-      documentId: row.document_id,
-      documentTitle: row.document_title,
-      filename: row.filename,
-      pageNumber: row.page_number,
-      chunkIndex: row.chunk_index,
-      content: row.content,
-      vectorScore: Math.max(0, cosineSimilarity(queryEmbedding, vector)),
-    };
-  });
-  return fuseHybridCandidates(candidates, queryText, topK);
-}
-
 async function querySupabaseVectorMatches(params: {
   userId: string;
   documentId: string | null;
   queryEmbedding: number[];
   matchCount: number;
 }): Promise<SupabaseMatchRow[]> {
-  const supabase = getSupabaseAdmin();
-  if (!supabase) return [];
-
+  const supabase = requireSupabaseAdmin();
   const vectorLiteral = formatPgvectorLiteral(params.queryEmbedding);
   const { data, error } = await supabase.rpc('match_document_chunks', {
     p_user_id: params.userId,
@@ -511,41 +407,27 @@ export async function queryHybridTopChunks(
   queryEmbedding: number[],
   topK = 10
 ): Promise<RetrievedChunk[]> {
-  const supabase = getSupabaseAdmin();
-  if (supabase) {
-    const matches = await querySupabaseVectorMatches({
-      userId,
-      documentId,
-      queryEmbedding,
-      matchCount: Math.max(topK * 4, 40),
-    });
+  const matches = await querySupabaseVectorMatches({
+    userId,
+    documentId,
+    queryEmbedding,
+    matchCount: Math.max(topK * 4, 40),
+  });
 
-    if (matches.length > 0) {
-      const candidates: HybridCandidateItem[] = matches.map((row) => ({
-        id: String(row.id),
-        documentId: String(row.document_id),
-        documentTitle: row.document_title ?? undefined,
-        filename: row.filename ?? undefined,
-        pageNumber: Number(row.page_number),
-        chunkIndex: Number(row.chunk_index),
-        content: String(row.chunk_text),
-        vectorScore: Number(row.similarity ?? 0),
-      }));
-      return fuseHybridCandidates(candidates, queryText, topK);
-    }
-  }
+  if (matches.length === 0) return [];
 
-  const rows = db
-    .prepare(
-      `SELECT dc.id, dc.user_id, dc.document_id, dc.page_number, dc.chunk_index, dc.content, dc.embedding,
-              d.title AS document_title, d.filename AS filename
-       FROM document_chunks dc
-       JOIN documents d ON d.id = dc.document_id
-       WHERE dc.user_id = ? AND dc.document_id = ?`
-    )
-    .all(userId, documentId) as ChunkWithDocRow[];
+  const candidates: HybridCandidateItem[] = matches.map((row) => ({
+    id: String(row.id),
+    documentId: String(row.document_id),
+    documentTitle: row.document_title ?? undefined,
+    filename: row.filename ?? undefined,
+    pageNumber: Number(row.page_number),
+    chunkIndex: Number(row.chunk_index),
+    content: String(row.chunk_text),
+    vectorScore: Number(row.similarity ?? 0),
+  }));
 
-  return rankHybridCandidates(rows, queryText, queryEmbedding, topK);
+  return fuseHybridCandidates(candidates, queryText, topK);
 }
 
 export async function queryHybridTopChunksAcrossAllDocuments(
@@ -554,41 +436,27 @@ export async function queryHybridTopChunksAcrossAllDocuments(
   queryEmbedding: number[],
   topK = 10
 ): Promise<RetrievedChunk[]> {
-  const supabase = getSupabaseAdmin();
-  if (supabase) {
-    const matches = await querySupabaseVectorMatches({
-      userId,
-      documentId: null,
-      queryEmbedding,
-      matchCount: Math.max(topK * 4, 40),
-    });
+  const matches = await querySupabaseVectorMatches({
+    userId,
+    documentId: null,
+    queryEmbedding,
+    matchCount: Math.max(topK * 4, 40),
+  });
 
-    if (matches.length > 0) {
-      const candidates: HybridCandidateItem[] = matches.map((row) => ({
-        id: String(row.id),
-        documentId: String(row.document_id),
-        documentTitle: row.document_title ?? undefined,
-        filename: row.filename ?? undefined,
-        pageNumber: Number(row.page_number),
-        chunkIndex: Number(row.chunk_index),
-        content: String(row.chunk_text),
-        vectorScore: Number(row.similarity ?? 0),
-      }));
-      return fuseHybridCandidates(candidates, queryText, topK);
-    }
-  }
+  if (matches.length === 0) return [];
 
-  const rows = db
-    .prepare(
-      `SELECT dc.id, dc.user_id, dc.document_id, dc.page_number, dc.chunk_index, dc.content, dc.embedding,
-              d.title AS document_title, d.filename AS filename
-       FROM document_chunks dc
-       JOIN documents d ON d.id = dc.document_id
-       WHERE dc.user_id = ?`
-    )
-    .all(userId) as ChunkWithDocRow[];
+  const candidates: HybridCandidateItem[] = matches.map((row) => ({
+    id: String(row.id),
+    documentId: String(row.document_id),
+    documentTitle: row.document_title ?? undefined,
+    filename: row.filename ?? undefined,
+    pageNumber: Number(row.page_number),
+    chunkIndex: Number(row.chunk_index),
+    content: String(row.chunk_text),
+    vectorScore: Number(row.similarity ?? 0),
+  }));
 
-  return rankHybridCandidates(rows, queryText, queryEmbedding, topK);
+  return fuseHybridCandidates(candidates, queryText, topK);
 }
 
 export async function queryTopChunks(
@@ -597,67 +465,21 @@ export async function queryTopChunks(
   queryEmbedding: number[],
   topK = 4
 ): Promise<RetrievedChunk[]> {
-  const supabase = getSupabaseAdmin();
-  if (supabase) {
-    const matches = await querySupabaseVectorMatches({
-      userId,
-      documentId,
-      queryEmbedding,
-      matchCount: topK,
-    });
-    if (matches.length > 0) {
-      return mapSupabaseMatchesToRetrieved(matches);
-    }
-  }
-
-  const rows = db
-    .prepare(
-      `SELECT id, user_id, document_id, page_number, chunk_index, content, embedding
-       FROM document_chunks
-       WHERE user_id = ? AND document_id = ?`
-    )
-    .all(userId, documentId) as ChunkRow[];
-
-  const scored = rows.map((row) => {
-    const vector = JSON.parse(row.embedding) as number[];
-    return {
-      id: row.id,
-      documentId: row.document_id,
-      pageNumber: row.page_number,
-      chunkIndex: row.chunk_index,
-      content: row.content,
-      score: cosineSimilarity(queryEmbedding, vector),
-    };
+  const matches = await querySupabaseVectorMatches({
+    userId,
+    documentId,
+    queryEmbedding,
+    matchCount: topK,
   });
 
-  scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, topK);
+  return mapSupabaseMatchesToRetrieved(matches);
 }
 
 export async function getDocumentChunksForUser(
   userId: string,
   documentId: string
 ): Promise<Array<{ page_number: number; chunk_index: number; content: string }>> {
-  const localRows = db
-    .prepare(
-      `SELECT page_number, chunk_index, content
-       FROM document_chunks
-       WHERE user_id = ? AND document_id = ?
-       ORDER BY page_number ASC, chunk_index ASC`
-    )
-    .all(userId, documentId) as Array<{
-    page_number: number;
-    chunk_index: number;
-    content: string;
-  }>;
-
-  if (localRows.length > 0) {
-    return localRows;
-  }
-
-  const supabase = getSupabaseAdmin();
-  if (!supabase) return [];
-
+  const supabase = requireSupabaseAdmin();
   const { data, error } = await supabase
     .from('document_chunks')
     .select('page_number, chunk_index, chunk_text')
@@ -684,27 +506,7 @@ export async function getDocumentChunksByPagesForUser(
   limit = 12
 ): Promise<Array<{ page_number: number; chunk_index: number; content: string }>> {
   if (pages.length === 0) return [];
-  const placeholders = pages.map(() => '?').join(',');
-  const localRows = db
-    .prepare(
-      `SELECT page_number, chunk_index, content
-       FROM document_chunks
-       WHERE user_id = ? AND document_id = ? AND page_number IN (${placeholders})
-       ORDER BY page_number ASC, chunk_index ASC
-       LIMIT ?`
-    )
-    .all(userId, documentId, ...pages, limit) as Array<{
-    page_number: number;
-    chunk_index: number;
-    content: string;
-  }>;
-
-  if (localRows.length > 0) {
-    return localRows;
-  }
-
-  const supabase = getSupabaseAdmin();
-  if (!supabase) return [];
+  const supabase = requireSupabaseAdmin();
 
   const { data, error } = await supabase
     .from('document_chunks')
@@ -731,17 +533,7 @@ export async function getDocumentChunkCountForUser(
   userId: string,
   documentId: string
 ): Promise<number> {
-  const row = db
-    .prepare('SELECT COUNT(*) AS cnt FROM document_chunks WHERE user_id = ? AND document_id = ?')
-    .get(userId, documentId) as { cnt: number } | undefined;
-
-  if (row && row.cnt > 0) {
-    return row.cnt;
-  }
-
-  const supabase = getSupabaseAdmin();
-  if (!supabase) return 0;
-
+  const supabase = requireSupabaseAdmin();
   const { count, error } = await supabase
     .from('document_chunks')
     .select('id', { count: 'exact', head: true })
@@ -759,21 +551,14 @@ export async function deleteDocumentVectors(
   userId: string,
   documentId: string
 ): Promise<void> {
-  const supabase = getSupabaseAdmin();
-  if (supabase) {
-    const { error } = await supabase
-      .from('document_chunks')
-      .delete()
-      .eq('user_id', userId)
-      .eq('document_id', documentId);
+  const supabase = requireSupabaseAdmin();
+  const { error } = await supabase
+    .from('document_chunks')
+    .delete()
+    .eq('user_id', userId)
+    .eq('document_id', documentId);
 
-    if (error) {
-      throw classifySupabaseError(error, 'delete');
-    }
+  if (error) {
+    throw classifySupabaseError(error, 'vector delete');
   }
-
-  db.prepare(`DELETE FROM document_chunks WHERE user_id = ? AND document_id = ?`).run(
-    userId,
-    documentId
-  );
 }

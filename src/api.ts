@@ -31,7 +31,18 @@ export function resolveApiBaseUrl(): string {
       : '';
   if (!raw) return '';
 
-  const normalized = raw.replace(/\/+$/, '');
+  const withScheme =
+    /^https?:\/\//i.test(raw) || raw.startsWith('/')
+      ? raw
+      : isLoopbackHost(raw.split('/')[0].split(':')[0])
+        ? `http://${raw}`
+        : `https://${raw}`;
+
+  const normalized = withScheme.replace(/\/+$/, '').replace(/\/api$/i, '');
+  if (!normalized || normalized.startsWith('/')) {
+    return normalized;
+  }
+
   try {
     const parsed = new URL(normalized);
     if (
@@ -44,9 +55,10 @@ export function resolveApiBaseUrl(): string {
       );
       return '';
     }
-    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+    const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\/api$/i, '');
+    return `${parsed.origin}${cleanPath}`.replace(/\/+$/, '');
   } catch {
-    return normalized;
+    return '';
   }
 }
 
